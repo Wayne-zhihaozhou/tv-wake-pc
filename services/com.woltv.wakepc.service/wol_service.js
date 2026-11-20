@@ -290,8 +290,16 @@ function buildMagicPacket(mac) {
     return packet;
 }
 
-var NET_CHECK_INTERVAL_MS = 3000;
+// How often to re-check network readiness while waiting to send.
+var NET_CHECK_INTERVAL_MS = 4000;
+// Total time to wait for the network to come up before giving up on this trigger.
 var NET_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
+// After the network reports ready, how many times to send the magic packet and
+// how long between attempts. Cold boot frequently reports "connected" a moment
+// before the NIC can actually emit broadcasts, so a single early send is often
+// lost — sending several times over a short window makes cold-start wake reliable.
+var SEND_RETRY_COUNT = 4;
+var SEND_RETRY_GAP_MS = 1000;
 
 function isConnectedPayload(res) {
     if (!res) { return false; }
@@ -322,6 +330,27 @@ function sendWOLWhenNetworkReady(cfg, cb) {
         if (cb) { cb(err); }
     }
 
+    // Wait until the network reports connected, then send the magic packet a few
+    // times with a short gap. The first "connected" moment after cold boot is
+    // often premature, so we keep retrying for a short window instead of sending
+    // only once. Returns as soon as one attempt succeeds; otherwise fails after
+    // all attempts are exhausted.
+    function sendWithRetry(remaining) {
+        if (remaining <= 0) {
+            finish(new Error('magic packet failed after ' + SEND_RETRY_COUNT + ' attempts'));
+            return;
+        }
+        sendWOL(cfg, function (err) {
+            if (err) {
+                console.log('wol attempt failed: ' + (err.message || err));
+                setTimeout(function () { sendWithRetry(remaining - 1); }, SEND_RETRY_GAP_MS);
+            } else {
+                console.log('magic packet sent OK');
+                finish(null);
+            }
+        });
+    }
+
     function checkAndSend() {
         if (Date.now() > deadline) {
             finish(new Error('network not ready within 5 minutes'));
@@ -330,7 +359,7 @@ function sendWOLWhenNetworkReady(cfg, cb) {
         networkReady(function (ok) {
             if (done) { return; }
             if (ok) {
-                sendWOL(cfg, function (err) { finish(err); });
+                sendWithRetry(SEND_RETRY_COUNT);
             } else {
                 setTimeout(checkAndSend, NET_CHECK_INTERVAL_MS);
             }
