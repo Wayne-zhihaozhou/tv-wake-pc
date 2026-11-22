@@ -541,141 +541,45 @@ function registerIncomingHooks() {
     });
 }
 
-// Resident-activity lifecycle. During cold boot the freshly launched service is
-// vulnerable: if webOS reclaims the process before a resident activity exists,
-// the service dies ("not lifted") and never sends the magic packet. Two things
-// protect against that:
-//   1) establishResident() runs at module load (see bottom of file), so the
-//      resident activity is created as early as possible — before any async DB
-//      round-trip — shrinking the window in which the process can be killed.
-//   2) creation is retried while it keeps failing, because ActivityManager can be
-//      briefly unavailable in the noisy boot window. A single failed attempt must
-//      not permanently mark the service as "not resident".
 var residentActivity = null;
-var residentCreating = false;
-var residentRetryTimer = null;
 
-function clearResidentRetry() {
-    if (residentRetryTimer) {
-        clearTimeout(residentRetryTimer);
-        residentRetryTimer = null;
-    }
-}
-
-// Attempt to create the resident activity. On failure, schedule a retry so a
-// transient boot-time hiccup does not strand the service as "not resident".
-function establishResident() {
-    if (residentActivity) { return true; }
-    if (residentCreating) { return false; }
-
-    var created = false;
+function keepResident() {
+    if (residentActivity) { return; }
     try {
-        residentCreating = true;
-        created = !!service.activityManager.create('wol-resident', function (activity) {
+        residentActivity = service.activityManager.create('wol-resident', function (activity) {
             resident.ok = true;
             resident.at = Date.now();
             resident.error = '';
             resident.activityId = (activity && activity.activityId) || '';
-            residentCreating = false;
-            clearResidentRetry();
             console.log('resident activity created: ' + JSON.stringify(activity));
         });
     } catch (e) {
         resident.ok = false;
         resident.error = String(e && e.message || e);
-        console.log('resident activity create threw: ' + resident.error);
-    }
-
-    if (!created) {
-        residentCreating = false;
-    }
-    return created;
-}
-
-function scheduleResidentRetry() {
-    clearResidentRetry();
-    if (residentActivity || residentCreating) { return; }
-    // Retry a few times with back-off while the process is still alive.
-    var attempts = 0;
-    var maxAttempts = 12;
-    function tick() {
-        // Success once the callback has fired (residentActivity set) or an attempt
-        // is already in flight — stop scheduling more retries.
-        if (residentActivity || residentCreating) { clearResidentRetry(); return; }
-        if (attempts++ >= maxAttempts) {
-            console.log('resident activity still not created after ' + maxAttempts + ' retries');
-            return;
-        }
-        // establishResident() returns true when creation succeeded; false means the
-        // create call failed this time, so try again shortly.
-        if (establishResident()) {
-            residentRetryTimer = setTimeout(tick, 1000 * attempts);
-        } else {
-            residentRetryTimer = setTimeout(tick, 1000);
-        }
-    }
-    tick();
-}
-
-// Backwards-compatible alias used by startWakeFeature().
-function keepResident() {
-    scheduleResidentRetry();
-}
-
-// Persist activity is what relaunches this service after a cold boot. During the
-// noisy boot window ActivityManager can be briefly unavailable, so a single failed
-// create must not strand future boots: retry until it succeeds (or we stop).
-var persistRetryTimer = null;
-var persistReady = false;
-
-function clearPersistRetry() {
-    if (persistRetryTimer) {
-        clearTimeout(persistRetryTimer);
-        persistRetryTimer = null;
+        console.log('resident activity failed: ' + resident.error);
     }
 }
 
 function ensurePersistActivity() {
-    if (persistReady) { return; }
-
-    function attempt() {
-        lunaCall(ACTIVITY_URI, 'create', {
-            activity: {
-                name: SERVICE_NAME + '.persist',
-                description: 'Persistent watchdog to relaunch WOL service after cold boot',
-                type: { persist: true, background: true },
-                callback: {
-                    method: 'luna://' + SERVICE_NAME + '/wake',
-                    params: { reason: 'boot' }
-                }
-            },
-            start: true,
-            replace: true,
-            subscribe: true
-        }, function (res) {
-            var p = res || {};
-            if (p.returnValue === false) {
-                console.log('persist activity create failed: ' + (p.errorText || '') + ' — retrying');
-            } else {
-                persistReady = true;
-                clearPersistRetry();
-                console.log('persist activity ready to relaunch service after cold boot');
+    lunaCall(ACTIVITY_URI, 'create', {
+        activity: {
+            name: SERVICE_NAME + '.persist',
+            description: 'Persistent watchdog to relaunch WOL service after cold boot',
+            type: { persist: true, background: true },
+            callback: {
+                method: 'luna://' + SERVICE_NAME + '/wake',
+                params: { reason: 'boot' }
             }
-        }, 8000);
-    }
-
-    if (!persistReady) {
-        attempt();
-        // Retry with back-off while ActivityManager may still be coming up.
-        var attempts = 0;
-        var maxAttempts = 10;
-        (function tick() {
-            if (persistReady || attempts++ >= maxAttempts) { return; }
-            persistRetryTimer = setTimeout(function () {
-                if (!persistReady) { attempt(); tick(); }
-            }, 2000 * attempts);
-        })();
-    }
+        },
+        start: true,
+        replace: true,
+        subscribe: true
+    }, function (res) {
+        var p = res || {};
+        if (p.returnValue === false) {
+            console.log('persist activity create failed: ' + (p.errorText || ''));
+        }
+    }, 8000);
 }
 
 function startWakeFeature() {
@@ -688,24 +592,10 @@ function startWakeFeature() {
     console.log('wake feature enabled');
 }
 
-function releaseResident() {
-    clearResidentRetry();
-    residentCreating = false;
-    if (residentActivity) {
-        try { residentActivity.release(); } catch (e) { }
-        resident.ok = false;
-        resident.activityId = '';
-        residentActivity = null;
-    }
-}
-
 function stopWakeFeature() {
     if (!wakeStarted) { return; }
     wakeStarted = false;
     FEATURE.wake = false;
-    // Stop holding the process alive so a disabled feature truly idles.
-    releaseResident();
-    clearPersistRetry();
     // Force re-subscription on next enable so a re-enabled switch starts fresh.
     for (var m in power.triggers) {
         if (Object.prototype.hasOwnProperty.call(power.triggers, m) && power.triggers[m]) {
@@ -722,10 +612,6 @@ function syncFeatures(cfg) {
 }
 
 registerIncomingHooks();
-// Establish the resident activity as early as possible — before the async
-// loadConfig below — so a freshly launched service survives the noisy boot
-// window instead of being reclaimed before it can send the magic packet.
-scheduleResidentRetry();
 loadConfig(function (err, cfg) {
     syncFeatures(cfg);
 });
