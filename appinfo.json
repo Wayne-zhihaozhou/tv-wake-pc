@@ -1,6 +1,6 @@
 {
     "id": "com.woltv.wakepc",
-    "version": "0.0.9",
+    "version": "0.0.10",
     "vendor": "WOL TV",
     "type": "web",
     "main": "index.html",
@@ -14,5 +14,11 @@
     "splashColor": "#10151c",
     "disableBackHistoryAPI": true,
     "handlesRelaunch": false,
-    "requiredACG": ["activity.operation", "database.operation", "network.query"]
+    "supportResidentLauncher": true,
+    "residentApp": true,
+    "requiredACG": ["activity.operation", "database.operation", "network.query"],
+    "capabilities": [
+        { "name": "luna.publish" },
+        { "name": "luna.subscribe" }
+    ]
 }

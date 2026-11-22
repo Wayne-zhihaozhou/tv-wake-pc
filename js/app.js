@@ -498,18 +498,46 @@
     }
     wireToggle(els.enableWake, '魔术包唤醒功能');
 
+    // ===== Route B：开机自启触发（常驻 App 拉起 JS 服务）=====
+    // 加 residentApp 后，系统冷启动会拉起本 App；这里主动调服务把 JS 服务拉起来。
+    // 注意：常驻 App 开机弹 UI 是已知取舍（见交接文档）。若可接受自动关窗，取消下面两行注释即可。
+    function bootTrigger() {
+        try { callService("getStatus", {}, 8000); } catch (e) {}
+        // window.setTimeout(function () {
+        //     try { if (window.PalmSystem && typeof window.PalmSystem.close === "function") { window.PalmSystem.close(); return; } } catch (e) {}
+        //     try { window.close(); } catch (e) {}
+        // }, 1500);
+    }
+    try {
+        if (window.document && window.document.addEventListener) {
+            window.document.addEventListener("webOSLaunch", bootTrigger);
+            window.document.addEventListener("webOSRelaunch", bootTrigger);
+        }
+    } catch (e) {}
+
     loadConfig();
     loadBuildInfo();
     loadPowerDiag();
     window.setInterval(loadPowerDiag, 5000);
     window.setTimeout(function () { focusAt(0); }, 300);
 
-    callService('getStatus', {}, 6000)
-        .then(function (res) {
-            setStatus('后台服务正常。', 'ok');
-        })
-        .catch(function () {
-            setStatus('警告：后台服务无响应。请重新部署或重启电视后重试。', 'err');
-        });
+    var okMsg = '后台服务正常。';
+    var errMsg = '警告：后台服务无响应。请重新部署或重启电视后重试。';
+    var bannerRetries = 0;
+    function checkBanner() {
+        callService('getStatus', {}, 6000)
+            .then(function () {
+                setStatus(okMsg, 'ok');
+            })
+            .catch(function () {
+                bannerRetries++;
+                if (bannerRetries <= 8) {
+                    window.setTimeout(checkBanner, 2000);
+                } else {
+                    setStatus(errMsg, 'err');
+                }
+            });
+    }
+    checkBanner();
 
 })();
