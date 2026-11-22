@@ -1,8 +1,25 @@
-var Service = require('webos-service');
-var dgram = require('dgram');
-var os = require('os');
-var fs = require('fs');
-var net = require('net');
+// ===== COLD-START PROBE (diagnostic logging) =====
+// Two-write strategy so an early-crashing boot is still observable:
+//   path A: console.log -> webOS logsvc -> /var/log/legacy-log  (needs stdout capture alive)
+//   path B: appendFileSync -> /var/log/wol_coldstart_probe.log  (survives if stdout routing broke)
+var _PROBE_PATH = '/var/log/wol_coldstart_probe.log';
+var _PROBE_FS = null;
+function P(m, extra) {
+    try {
+        var line = new Date().toISOString() + ' [probe] ' + m + (extra ? ' ' + JSON.stringify(extra) : '');
+        if (!_PROBE_FS) { try { _PROBE_FS = require('fs'); } catch (e) {} }
+        if (_PROBE_FS) { try { _PROBE_FS.appendFileSync(_PROBE_PATH, line + '\n'); } catch (e) {} }
+
+    } catch (e) {}
+    try { process.stdout.write('[coldstart] ' + m + (extra ? ' ' + JSON.stringify(extra) : '') + '\n'); } catch (e) {}
+
+}
+P('module load start');
+var Service = require('webos-service');   P('require webos-service ok')
+var dgram = require('dgram');             P('require dgram ok')
+var os = require('os');                   P('require os ok')
+var fs = require('fs');                   P('require fs ok')
+var net = require('net');                 P('require net ok')
 
 var SERVICE_NAME = 'com.woltv.wakepc.service';
 var DB_URI = 'luna://com.palm.db';
@@ -30,7 +47,9 @@ var DEFAULT_CONFIG = {
 var FEATURE = { wake: true };
 var wakeStarted = false;
 
-var service = new Service(SERVICE_NAME);
+var service;
+try { service = new Service(SERVICE_NAME); P('new Service ok'); }
+catch (e) { P('new Service FAILED', e && e.message ? e.message : String(e)); throw e; }
 var lastSend = { at: 0, ok: false, error: '', reason: '' };
 
 var configCache = null;
@@ -100,14 +119,16 @@ function fullConfig(device) {
 }
 
 function loadConfig(cb) {
-    if (configCache) { cb(null, fullConfig(configCache)); return; }
+    if (configCache) { P('loadConfig cache', { mac: fullConfig(configCache).mac }); cb(null, fullConfig(configCache)); return; }
     dbCall('find', { query: { from: KIND } }, function (res) {
         var raw = null;
         if (res && res.returnValue && res.results && res.results.length > 0) {
             raw = res.results[0];
         }
         configCache = raw || {};
-        cb(null, fullConfig(configCache));
+        var loaded = fullConfig(configCache);
+        P('loadConfig db', { mac: loaded.mac, enableWake: loaded.enableWake });
+        cb(null, loaded);
     });
 }
 
@@ -122,14 +143,17 @@ function saveConfig(cfg, cb) {
         obj.enableWake = typeof cfg.enableWake === 'boolean' ? cfg.enableWake : DEFAULT_CONFIG.enableWake;
 
         configCache = obj;
+        P('saveConfig write', { mac: obj.mac, enableWake: obj.enableWake });
 
         function doPut() {
             dbCall('put', { objects: [obj] }, function (res) {
                 if (res && res.returnValue) {
+                    P('saveConfig ok');
                     cb(null, fullConfig(configCache));
                 } else {
                     ensureKind(function () {
                         dbCall('put', { objects: [obj] }, function (res2) {
+                            P('saveConfig ok');
                             cb(null, fullConfig(configCache));
                         });
                     });
@@ -219,7 +243,7 @@ function tcpProbe(host, port, timeoutMs, cb) {
 
 function tcpSweep(cb) {
     var ip = getLocalIpv4();
-    if (!ip) { cb(); return; }
+    if (!ip) { P('tcpSweep skip: no local IPv4'); cb(); return; }
     var parts = ip.split('.').map(Number);
     var subnet = parts[0] + '.' + parts[1] + '.' + parts[2] + '.';
     var own = parts[3];
@@ -357,9 +381,11 @@ function sendWOLWhenNetworkReady(cfg, cb) {
             return;
         }
         networkReady(function (ok) {
+            P('network ready', { ok: ok });
             if (done) { return; }
             if (ok) {
                 sendWithRetry(SEND_RETRY_COUNT);
+                P('start sending magic packet');
             } else {
                 setTimeout(checkAndSend, NET_CHECK_INTERVAL_MS);
             }
@@ -369,6 +395,7 @@ function sendWOLWhenNetworkReady(cfg, cb) {
 }
 
 function sendWOL(cfg, cb) {
+    P('sendWOL start', { mac: (cfg && cfg.mac) || 'DEFAULT' });
     var packet;
     try {
         packet = buildMagicPacket(cfg.mac);
@@ -390,22 +417,27 @@ function sendWOL(cfg, cb) {
     }
 
     socket.on('error', function (err) {
-        finish(err);
+        console.log('wol socket error: ' + (err && err.message || err));
+        P('sendWOL socket error', { error: err && err.message || String(err) });
     });
-
     socket.bind(function () {
+        var broadcastOn = cfg.broadcast !== false;
+        if (broadcastOn) {
+            socket.setBroadcast(true);
+        }
+        P('sendWOL send', { host: host, port: port, broadcast: broadcastOn, len: packet.length });
         try {
-            if (cfg.broadcast !== false) {
-                socket.setBroadcast(true);
-            }
             socket.send(packet, 0, packet.length, port, host, function (err) {
                 if (err) {
+                    console.log('wol send error: ' + (err.message || err));
                     finish(err);
                 } else {
+                    console.log('magic packet sent OK');
                     finish(null);
                 }
             });
         } catch (e) {
+            console.log('wol send threw: ' + (e && e.message || e));
             finish(e);
         }
     });
@@ -438,7 +470,8 @@ function ackPowerPrepare(ackMethod, triggerMethod, timestamp) {
 var lastTriggerAt = 0;
 
 function triggerWake(reason, detail) {
-    if (!FEATURE.wake) { return; }
+    P('triggerWake', { reason: reason });
+    if (!FEATURE.wake) { P('triggerWake skipped: feature off'); return; }
     var now = Date.now();
     if (now - lastTriggerAt < 30000) {
         console.log('power trigger ignored (duplicate): ' + reason);
@@ -450,6 +483,7 @@ function triggerWake(reason, detail) {
     rememberEvent(reason + ' @ ' + nowIso());
     console.log('power trigger: ' + reason + ' detail=' + JSON.stringify(detail || null));
     loadConfig(function (err, cfg) {
+        P('triggerWake config loaded', { mac: cfg && cfg.mac, enableWake: cfg && cfg.enableWake });
         sendMagicPacket(cfg, reason, function () { });
     });
 }
@@ -479,6 +513,7 @@ function registerPowerTrigger(trigger) {
             state.subscribed = true;
             state.error = '';
             console.log('registered for ' + trigger.method);
+        P('power trigger registered', { method: trigger.method });
             return;
         }
         state.events++;
@@ -490,12 +525,14 @@ function registerPowerTrigger(trigger) {
     });
     subscription.on('cancel', function () {
         state.subscribed = false;
+        P('power trigger cancelled', { method: trigger.method });
         console.log('subscription cancelled: ' + trigger.method);
-        setTimeout(function () { registerPowerTrigger(trigger); }, 5000);
+        setTimeout(function () { P('power trigger resubscribe scheduled'); registerPowerTrigger(trigger); }, 5000);
     });
 }
 
 function registerPowerTriggers() {
+    P('registerPowerTriggers', { count: POWER_TRIGGERS.length });
     for (var i = 0; i < POWER_TRIGGERS.length; i++) {
         registerPowerTrigger(POWER_TRIGGERS[i]);
     }
@@ -511,6 +548,7 @@ function ensurePowerTriggers() {
         powerWatchdog = setInterval(function () {
             if (wakeStarted) { registerPowerTriggers(); }
         }, 60 * 1000);
+        console.log('power watchdog started');
     }
 }
 
@@ -544,7 +582,8 @@ function registerIncomingHooks() {
 var residentActivity = null;
 
 function keepResident() {
-    if (residentActivity) { return; }
+    if (residentActivity) { P('keepResident skip: already exists'); return; }
+    P('keepResident attempt start');
     try {
         residentActivity = service.activityManager.create('wol-resident', function (activity) {
             resident.ok = true;
@@ -552,11 +591,13 @@ function keepResident() {
             resident.error = '';
             resident.activityId = (activity && activity.activityId) || '';
             console.log('resident activity created: ' + JSON.stringify(activity));
+            P('resident created', { activityId: resident.activityId });
         });
     } catch (e) {
         resident.ok = false;
         resident.error = String(e && e.message || e);
         console.log('resident activity failed: ' + resident.error);
+        P('resident create threw', { error: resident.error });
     }
 }
 
@@ -576,20 +617,26 @@ function ensurePersistActivity() {
         subscribe: true
     }, function (res) {
         var p = res || {};
+        P('persist callback', { returnValue: p.returnValue, subscribed: p.subscribed, errorText: p.errorText || '' });
         if (p.returnValue === false) {
             console.log('persist activity create failed: ' + (p.errorText || ''));
+            P('persist CREATE FAILED', { errorText: p.errorText || '' });
+        } else {
+            console.log('persist activity created');
         }
     }, 8000);
 }
 
 function startWakeFeature() {
-    if (wakeStarted) { return; }
+    if (wakeStarted) { P('startWakeFeature skip: already started'); return; }
+    P('startWakeFeature ENTER');
     wakeStarted = true;
     FEATURE.wake = true;
     keepResident();
     ensurePersistActivity();
     ensurePowerTriggers();
     console.log('wake feature enabled');
+    P('wake feature enabled');
 }
 
 function stopWakeFeature() {
@@ -610,14 +657,18 @@ function stopWakeFeature() {
 function syncFeatures(cfg) {
     if (!cfg || cfg.enableWake !== false) { startWakeFeature(); } else { stopWakeFeature(); }
 }
-
+P('module entry: registering hooks + loading config');
+console.log('[coldstart] service pid=' + process.pid + ' uptimeSec=' + Math.round((Date.now() - startedAt) / 1000));
+P('registerIncomingHooks done');
 registerIncomingHooks();
 loadConfig(function (err, cfg) {
+    P('initial loadConfig done', { err: err && err.message, mac: cfg && cfg.mac, enableWake: cfg && cfg.enableWake });
     syncFeatures(cfg);
 });
 
 service.register('wake', function (message) {
     var p = message.payload || {};
+    P('wake handler received', { reason: p.reason || 'boot', hasMac: !!p.mac });
     if (!FEATURE.wake) {
         message.respond({ returnValue: false, errorText: '魔术包唤醒功能已关闭', errorCode: -2 });
         return;
@@ -636,6 +687,7 @@ service.register('wake', function (message) {
         }
 
         sendMagicPacket(cfg, p.reason || 'boot', function (sendErr) {
+            P('wake handler sendMagicPacket', { reason: p.reason || 'boot' });
             respond(sendErr);
         });
     });
@@ -643,6 +695,7 @@ service.register('wake', function (message) {
 
 service.register('getConfig', function (message) {
     loadConfig(function (err, cfg) {
+        P('getConfig', { err: err && err.message, mac: (cfg && cfg.mac) || null, enableWake: (cfg && cfg.enableWake) });
         if (err) {
             message.respond({ returnValue: false, errorText: String(err.errorText || err) });
         } else {
@@ -653,6 +706,7 @@ service.register('getConfig', function (message) {
 
 service.register('setConfig', function (message) {
     var p = message.payload || {};
+    P('setConfig request', { mac: p.mac, enableWake: p.enableWake });
     try {
         if (!p.mac) {
             message.respond({ returnValue: false, errorText: 'mac is required' });
@@ -700,6 +754,7 @@ service.register('scan', function (message) {
         if (err) {
             message.respond({ returnValue: false, errorText: String(err.errorText || err) });
         } else {
+            P('scan', { count: (res.devices && res.devices.length) || 0, localIp: res.localIp });
             message.respond({ returnValue: true, devices: res.devices, broadcast: res.broadcast });
         }
     });
