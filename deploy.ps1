@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$TvIp       = '192.168.1.4',
     [int]   $TvPort     = 9922,
@@ -245,6 +245,66 @@ function Set-AresEndpoint([string]$CfgPath, [string]$DeviceName, [string]$HostNa
     return $keyName
 }
 
+function Get-NovacomKeysDir {
+    $prof = 'tv'
+    try {
+        $p = (& ares-config -c 2>&1 | Out-String)
+        if ($p -match 'profile set to\s+(\S+)') { $prof = $Matches[1] }
+        elseif ($p -match '\b(ose|tv|signage|apollo)\b') { $prof = $Matches[1] }
+    } catch {}
+    foreach ($root in @($env:USERPROFILE, $env:APPDATA)) {
+        $c = Join-Path $root (".webos\$prof\keys")
+        if (Test-Path $c) { return $c }
+    }
+    return Join-Path $env:USERPROFILE (".webos\$prof\keys")
+}
+
+function New-AresTvKey([string]$Passphrase) {
+    if (-not $Passphrase) { return $null }
+    $out = & ares-novacom --getkey --passphrase $Passphrase 2>&1 | Out-String
+    if ($out -match 'ERR!|Failed to|Error:|denied|invalid|no such device') { return $null }
+    $lines = @($out -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($ln in $lines) {
+        if ($ln -notmatch 'ERR!|Failed to|Error:|denied|invalid|no such device') { return $ln }
+    }
+    $kd = Get-NovacomKeysDir
+    try {
+        $f = Get-ChildItem $kd -Filter '*.pub' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($f) { return [System.IO.Path]::GetFileNameWithoutExtension($f.Name) }
+    } catch {}
+    return $null
+}
+
+function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$Host, [int]$Port, [string]$KeyName) {
+    $json = Read-AresDevices $CfgPath
+    $lst  = New-Object System.Collections.Generic.List[object]
+    if ($json) {
+        foreach ($x in @($json)) { $lst.Add($x) }
+    }
+    if ($lst.name -contains $Name) { return $false }
+    $entry = [ordered]@{
+        name       = $Name
+        host       = $Host
+        port       = "$Port"
+        default    = $true
+        privateKey = [ordered]@{ openSsh = $KeyName }
+    }
+    $lst.Add($entry)
+    Save-AresDevices $CfgPath $lst
+    return $true
+}
+
+function Register-AresTvDevice([string]$CfgPath, [string]$Name, [string]$Host, [int]$Port) {
+    $Passphrase = Get-Passphrase
+    if (-not $Passphrase) { return $false }
+    $keyName = New-AresTvKey $Passphrase
+    if (-not $keyName) { return $false }
+    if (-not (Add-AresDeviceEntry $CfgPath $Name $Host $Port $keyName)) { return $false }
+    $script:KeyAlreadyFetched = $true
+    $script:KeyName           = $keyName
+    return $true
+}
+
 function Get-Passphrase {
     if ($Passphrase) { return $Passphrase }
     if ($env:WEBOS_PASSPHRASE) { return $env:WEBOS_PASSPHRASE }
@@ -335,20 +395,27 @@ try {
         $summary += 'FAIL cfg'; exit 1
     }
 
-    $cfgJson  = Read-AresDevices $cfgPath
-    $devNames = @()
-    if ($cfgJson) { $devNames = @($cfgJson | ForEach-Object { $_.name }) }
-    if ($devNames -notcontains $Device) {
-        Fail "ares 配置里没有名为 '$Device' 的设备（现有: $($devNames -join ', ')）。"
-        $summary += 'FAIL cfg'; exit 1
-    }
-
     $script:CfgPath    = $cfgPath
     $script:CfgBackup  = "$cfgPath.wolbak"
     $script:CfgExisted = $true
     Copy-Item $cfgPath $script:CfgBackup -Force
 
     $relayPort = Start-TvRelay $srcIp $TvIp $TvPort
+
+    $cfgJson  = Read-AresDevices $cfgPath
+    $devNames = @()
+    if ($cfgJson) { $devNames = @($cfgJson | ForEach-Object { $_.name }) }
+    if ($devNames -notcontains $Device) {
+        Info "配置里没有名为 '$Device' 的设备（现有: $($devNames -join ', ')）"
+        Ok "正在自动注册电视为设备 '$Device' ..."
+        if (-not (Register-AresTvDevice $cfgPath $Device '127.0.0.1' $relayPort)) {
+            Fail "自动注册设备 '$Device' 失败。请确认电视 Developer Mode 保持前台且 Passphrase 正确，或手动执行: ares-setup-device -a -n $Device -i $TvIp"
+            $summary += 'FAIL cfg'; exit 1
+        }
+    } else {
+        Info "已存在设备 '$Device'，复用其配置"
+    }
+
     $keyName   = Set-AresEndpoint $cfgPath $Device '127.0.0.1' $relayPort
     if (-not $keyName) {
         Fail "写入 ares 设备配置失败。"
@@ -366,8 +433,9 @@ try {
 
     Say "`n[5/8] 准备 SSH 密钥 ..."
     $keyPath = Join-Path $env:USERPROFILE (".ssh\$keyName")
-    if (Test-Path $keyPath) {
-        Ok "已存在 SSH 密钥 $keyName，跳过 --getkey"
+    if ($script:KeyAlreadyFetched -or (Test-Path $keyPath)) {
+        if ($script:KeyAlreadyFetched) { Ok "已在注册阶段获取密钥 $keyName，跳过 --getkey" }
+        else                           { Ok "已存在 SSH 密钥 $keyName，跳过 --getkey" }
         $summary += 'OK key'
     } else {
         $Passphrase = Get-Passphrase
