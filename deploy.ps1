@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$TvIp       = '192.168.1.4',
     [int]   $TvPort     = 9922,
@@ -244,51 +244,39 @@ function Set-AresEndpoint([string]$CfgPath, [string]$DeviceName, [string]$HostNa
     return $keyName
 }
 
-function Get-NovacomKeysDir {
-    $prof = 'tv'
-    try {
-        $p = (& ares-config -c 2>&1 | Out-String)
-        if ($p -match 'profile set to\s+(\S+)') { $prof = $Matches[1] }
-        elseif ($p -match '\b(ose|tv|signage|apollo)\b') { $prof = $Matches[1] }
-    } catch {}
-    foreach ($root in @($env:USERPROFILE, $env:APPDATA)) {
-        $c = Join-Path $root (".webos\$prof\keys")
-        if (Test-Path $c) { return $c }
-    }
-    return Join-Path $env:USERPROFILE (".webos\$prof\keys")
-}
 
-function New-AresTvKey([string]$Passphrase) {
-    if (-not $Passphrase) { return $null }
-    $out = & ares-novacom --getkey --passphrase $Passphrase 2>&1 | Out-String
-    if ($out -match 'ERR!|Failed to|Error:|denied|invalid|no such device') { return $null }
-    $lines = @($out -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    foreach ($ln in $lines) {
-        if ($ln -notmatch 'ERR!|Failed to|Error:|denied|invalid|no such device') { return $ln }
-    }
-    $kd = Get-NovacomKeysDir
-    try {
-        $f = Get-ChildItem $kd -Filter '*.pub' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($f) { return [System.IO.Path]::GetFileNameWithoutExtension($f.Name) }
-    } catch {}
-    return $null
-}
 
-function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$HostName, [int]$Port, [string]$KeyName) {
+function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$HostName, [int]$Port, [string]$KeyName, [string]$Passphrase) {
     $json = Read-AresDevices $CfgPath
     $lst  = New-Object System.Collections.Generic.List[object]
     if ($json) {
         foreach ($x in @($json)) { $lst.Add($x) }
     }
-    if ($lst.name -contains $Name) { return $false }
-    $entry = [ordered]@{
-        name       = $Name
-        host       = $HostName
-        port       = "$Port"
-        default    = $true
-        privateKey = [ordered]@{ openSsh = $KeyName }
+    $updated = $false
+    foreach ($d in $lst) {
+        if ($d.name -eq $Name) {
+            $d.host       = $HostName
+            $d.port       = "$Port"
+            $d.default    = $true
+            $d.profile    = 'tv'
+            $d.username   = 'prisoner'
+            $d.passphrase = $Passphrase
+            if ($d.privateKey) { $d.privateKey.openSsh = $KeyName }
+            $updated = $true
+        }
     }
-    $lst.Add($entry)
+    if (-not $updated) {
+        $lst.Add([ordered]@{
+            name       = $Name
+            host       = $HostName
+            port       = "$Port"
+            default    = $true
+            profile    = 'tv'
+            username   = 'prisoner'
+            passphrase = $Passphrase
+            privateKey = [ordered]@{ openSsh = $KeyName }
+        })
+    }
     Save-AresDevices $CfgPath $lst
     return $true
 }
@@ -296,9 +284,18 @@ function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$HostName,
 function Register-AresTvDevice([string]$CfgPath, [string]$Name, [string]$HostName, [int]$Port) {
     $Passphrase = Get-Passphrase
     if (-not $Passphrase) { return $false }
-    $keyName = New-AresTvKey $Passphrase
-    if (-not $keyName) { return $false }
-    if (-not (Add-AresDeviceEntry $CfgPath $Name $HostName $Port $keyName)) { return $false }
+    Add-AresDeviceEntry $CfgPath $Name $HostName $Port 'placeholder' $Passphrase | Out-Null
+    $out = & ares-novacom --getkey --device $Name --passphrase $Passphrase 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $out -match 'ERR!|Failed to|Error:|denied|invalid') {
+        $lines = @($out -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match 'ERR|Failed|Error' })
+        $script:GetKeyMsg = if ($lines) { $lines[-1] } else { $out.Trim() }
+        return $false
+    }
+    if ($out -notmatch 'SSH Private Key:\s*(\S+)') {
+        $script:GetKeyMsg = 'getkey 未输出 "SSH Private Key:" 路径'; return $false
+    }
+    $keyName = Split-Path -Leaf $Matches[1]
+    Add-AresDeviceEntry $CfgPath $Name $HostName $Port $keyName $Passphrase | Out-Null
     $script:KeyAlreadyFetched = $true
     $script:KeyName           = $keyName
     return $true
@@ -405,16 +402,16 @@ try {
     $cfgJson  = Read-AresDevices $cfgPath
     $devNames = @()
     if ($cfgJson) { $devNames = @($cfgJson | ForEach-Object { $_.name }) }
-    if ($devNames -notcontains $Device) {
-        Info "配置里没有名为 '$Device' 的设备（现有: $($devNames -join ', ')）"
-        Ok "正在自动注册电视为设备 '$Device' ..."
-        if (-not (Register-AresTvDevice $cfgPath $Device '127.0.0.1' $relayPort)) {
-            Fail "自动注册设备 '$Device' 失败。请确认电视 Developer Mode 保持前台且 Passphrase 正确，或手动执行: ares-setup-device -a -n $Device -i $TvIp"
-            $summary += 'FAIL cfg'; exit 1
-        }
-    } else {
-        Info "已存在设备 '$Device'，复用其配置"
+    $script:GetKeyMsg = $null
+    Info "现有 ares 设备: $($devNames -join ', ')"
+    Ok "注册/更新设备 '$Device'（连接 $TvIp`:$TvPort 取信任密钥）..."
+    if (-not (Register-AresTvDevice $cfgPath $Device $TvIp $TvPort)) {
+        $detail = if ($script:GetKeyMsg) { " (" + $script:GetKeyMsg + ")" } else { "" }
+        Fail "自动注册设备 '$Device' 失败$detail。"
+        Fail "请确认电视 Developer Mode 保持前台、Key Server=ON 且 Passphrase 正确；或手动: ares-novacom --getkey --device $Device --passphrase <码>"
+        $summary += 'FAIL cfg'; exit 1
     }
+    Ok "已注册设备 '$Device'，信任密钥 $script:KeyName"
 
     $keyName   = Set-AresEndpoint $cfgPath $Device '127.0.0.1' $relayPort
     if (-not $keyName) {
