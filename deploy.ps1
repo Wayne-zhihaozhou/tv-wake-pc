@@ -275,7 +275,7 @@ function New-AresTvKey([string]$Passphrase) {
     return $null
 }
 
-function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$Host, [int]$Port, [string]$KeyName) {
+function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$HostName, [int]$Port, [string]$KeyName) {
     $json = Read-AresDevices $CfgPath
     $lst  = New-Object System.Collections.Generic.List[object]
     if ($json) {
@@ -284,7 +284,7 @@ function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$Host, [in
     if ($lst.name -contains $Name) { return $false }
     $entry = [ordered]@{
         name       = $Name
-        host       = $Host
+        host       = $HostName
         port       = "$Port"
         default    = $true
         privateKey = [ordered]@{ openSsh = $KeyName }
@@ -294,12 +294,12 @@ function Add-AresDeviceEntry([string]$CfgPath, [string]$Name, [string]$Host, [in
     return $true
 }
 
-function Register-AresTvDevice([string]$CfgPath, [string]$Name, [string]$Host, [int]$Port) {
+function Register-AresTvDevice([string]$CfgPath, [string]$Name, [string]$HostName, [int]$Port) {
     $Passphrase = Get-Passphrase
     if (-not $Passphrase) { return $false }
     $keyName = New-AresTvKey $Passphrase
     if (-not $keyName) { return $false }
-    if (-not (Add-AresDeviceEntry $CfgPath $Name $Host $Port $keyName)) { return $false }
+    if (-not (Add-AresDeviceEntry $CfgPath $Name $HostName $Port $keyName)) { return $false }
     $script:KeyAlreadyFetched = $true
     $script:KeyName           = $keyName
     return $true
@@ -314,6 +314,7 @@ function Get-Passphrase {
         if ($p) { return $p }
     }
     $p = Read-Host "请输入电视 Developer Mode 左下角显示的 6 位 Passphrase（区分大小写）"
+    if (-not $p) { return $null }
     return $p.Trim()
 }
 
