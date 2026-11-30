@@ -23,13 +23,6 @@ $script:CfgBackup     = $null
 $script:CfgExisted    = $false
 $script:Cleaned       = $false
 
-Register-EngineEvent PowerShell.Exiting -Action {
-    if ($env:WOL_NO_PAUSE) { return }
-    Write-Host ""
-    Write-Host "按回车键关闭窗口..." -ForegroundColor Yellow
-    try { Read-Host } catch {}
-} | Out-Null
-
 function Say($msg) { Write-Host $msg }
 function Ok($msg)  { Write-Host ("  [OK]   " + $msg) -ForegroundColor Green }
 function Fail($msg){ Write-Host ("  [FAIL] " + $msg) -ForegroundColor Red }
@@ -41,6 +34,12 @@ trap {
     Write-Host ""
     Write-Host "发生未捕获错误: $_" -ForegroundColor Red
     exit 1
+}
+
+function Pause {
+    if ($env:WOL_NO_PAUSE) { return }
+    Write-Host "`n按回车键关闭窗口..." -ForegroundColor Yellow
+    try { $null = Read-Host } catch {}
 }
 
 function Invoke-Cleanup {
@@ -521,12 +520,12 @@ try {
 
 } finally {
     Invoke-Cleanup
-}
-
-Say "`n================ 结果汇总 ================" -ForegroundColor Cyan
-$summary | ForEach-Object { Write-Host "  $_" }
-if (-not ($summary | Where-Object { $_ -like 'FAIL*' })) {
-    Say ">>> 全部成功！请到电视上打开「唤醒电脑」应用，核对 MAC/IP 并保存。" -ForegroundColor Green
-} else {
-    Say ">>> 存在失败项，请把上面输出发给我。" -ForegroundColor Yellow
+    "`n================ 结果汇总 ================" | Write-Host -ForegroundColor Cyan
+    $summary | ForEach-Object { Write-Host "  $_" }
+    if (-not ($summary | Where-Object { $_ -like 'FAIL*' })) {
+        Write-Host ">>> 全部成功！请到电视上打开「唤醒电脑」应用，核对 MAC/IP 并保存。" -ForegroundColor Green
+    } else {
+        Write-Host ">>> 存在失败项，请把上面输出发给我。" -ForegroundColor Yellow
+    }
+    Pause
 }
