@@ -110,6 +110,10 @@ ares-novacom --run "grep 'wakepc' /var/log/legacy-log" -d lg
 | /var/log/initctl.log | 服务/应用启动记录 | ✅ | ❌ 不记我们 |
 | /var/log/bootd.log | boot daemon | ✅ | ❌ 不记我们 |
 | /data/log/wol_events.log | 我们自己的事件日志 | ❌ jail 隔离 | — |
+| /var/log/wol_coldstart_probe.log | 冷启动探针文件（P() 直写） | ✅ | ✅ |
+
+探针文件大小保护：`wol_service.js` 的 P() 在每次追加前检查文件大小，超过 256KB 自动清空重写，
+因此探针文件永远不会无限增长（正常速率约每分钟 1 行，256KB 约够记 2 天，滚动覆盖）。
 
 权限前提: 开发机通过 deploy.ps1（6 位 Passphrase -> SSH 密钥）登录电视，身份是 jail 用户 prisoner，无 root、无 luna-send、无 dmesg. 本文所有结论都在此权限下实机核实。
 

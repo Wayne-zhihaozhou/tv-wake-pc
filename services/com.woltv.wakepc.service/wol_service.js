@@ -3,13 +3,21 @@
 //   path A: console.log -> webOS logsvc -> /var/log/legacy-log  (needs stdout capture alive)
 //   path B: appendFileSync -> /var/log/wol_coldstart_probe.log  (survives if stdout routing broke)
 var _PROBE_PATH = '/var/log/wol_coldstart_probe.log';
+// Hard cap so the probe file can never grow unbounded on the TV:
+// once it exceeds this size it is truncated before the next append.
+var _PROBE_MAX_BYTES = 256 * 1024;
 var _PROBE_FS = null;
 function P(m, extra) {
     try {
         var line = new Date().toISOString() + ' [probe] ' + m + (extra ? ' ' + JSON.stringify(extra) : '');
         if (!_PROBE_FS) { try { _PROBE_FS = require('fs'); } catch (e) {} }
-        if (_PROBE_FS) { try { _PROBE_FS.appendFileSync(_PROBE_PATH, line + '\n'); } catch (e) {} }
-
+        if (_PROBE_FS) {
+            try {
+                var st = _PROBE_FS.statSync(_PROBE_PATH);
+                if (st.size > _PROBE_MAX_BYTES) { _PROBE_FS.writeFileSync(_PROBE_PATH, ''); }
+            } catch (e) {}
+            try { _PROBE_FS.appendFileSync(_PROBE_PATH, line + '\n'); } catch (e) {}
+        }
     } catch (e) {}
     try { process.stdout.write('[coldstart] ' + m + (extra ? ' ' + JSON.stringify(extra) : '') + '\n'); } catch (e) {}
 
