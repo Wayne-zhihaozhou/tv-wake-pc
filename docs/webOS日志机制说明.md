@@ -2,6 +2,7 @@
 
 > 用途：说清楚 com.woltv.wakepc 这个服务（wol_service.js）的哪些动作会出现在电视的系统日志里、以什么形式、记在哪，以及怎么拿这份"可观测性"去做调试——尤其是冷启动唤醒排查。
 > 依据：在真实设备 lg（LG webOSTV，aarch64）上用 ares-novacom --run 实机核实过的日志记录，非推测。
+> **只想快速查日志？** 直接看 [日志排查与获取指南](./日志排查与获取指南.md) §0.1「六位置全景速查」与第 10 节「维护 SOP」；本文讲机制原理。
 
 ---
 
@@ -187,7 +188,7 @@ ares-novacom --run "grep 'wakepc' /var/log/legacy-log" -d lg
 因此探针文件永远不会无限增长（滚动覆盖）。2026-12 起 warn/error 与崩溃信息也写入该文件，
 排查失败原因时优先看它（不依赖 stdout 捕获是否存活）。
 
-权限前提: 开发机通过 deploy.ps1（6 位 Passphrase -> SSH 密钥）登录电视，身份是 jail 用户 prisoner，无 root、无 luna-send、无 dmesg. 本文所有结论都在此权限下实机核实。
+权限前提: 开发机通过 ares-novacom（设备注册: 6 位 Passphrase -> 加密 SSH 密钥）登录电视，身份是 jail 用户 prisoner，无 root、无 luna-send（只有 luna-send-pub）、无 dmesg. 本文所有结论都在此权限下实机核实。
 
 ---
 
