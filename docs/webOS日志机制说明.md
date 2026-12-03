@@ -33,19 +33,37 @@
 
 ---
 
-## 2. 路径 A：我们自己 console.log() 打出来的（靠 stdout 捕获）
+## 2. 路径 A：我们自己打出来的日志（靠 stdout 捕获）
 
 wol_service.js 里任何 console.log(...) / console.error(...)，都会进日志。这是我们唯一能主动控制的记录方式。
 
+**2026-12 起统一走分级日志函数 `LOG(level, msg, extra)`**（level = info / warn / error）：
+
+- 所有级别都进内存日志环（见第 5 节）并经 console 输出，行首统一带 `[wakepc][级别]` 前缀，方便 grep；
+- **warn / error 额外直写探针文件（路径 B）**——即使 stdout 捕获断了，失败也留痕；
+- 冷启动关键路径仍用 `P()`（`[probe]` / `[coldstart]` 标记，兼容既有文档与脚本）。
+
 | 代码里的调用 | 日志里出现的文字 |
 | --- | --- |
-| console.log('wake feature enabled') | wake feature enabled |
-| console.log('magic packet sent OK') | magic packet sent OK |
-| console.log('power trigger: ' + reason, ...) | power trigger: powerOn detail={...} |
-| console.log('incoming ' + hook.method, ...) | incoming registerPreparePowerOn: {...} |
-| console.log('resident activity failed: ' + ...) | resident activity failed: <err> |
+| LOG('info', 'wake feature enabled') | [wakepc][info] wake feature enabled |
+| LOG('info', 'magic packet sent OK', {...}) | [wakepc][info] magic packet sent OK {"host":...,"port":9} |
+| LOG('info', 'wol burst done', {...}) | [wakepc][info] wol burst done {"burst":3,"ok":true,...} |
+| LOG('info', 'power trigger: ' + reason, {...}) | [wakepc][info] power trigger: powerOn {"detail":{...}} |
+| LOG('error', 'resident activity failed', {...}) | [wakepc][error] resident activity failed {"error":...}（同时进探针文件） |
+| LOG('warn', 'luna timeout', {...}) | [wakepc][warn] luna timeout {"uri":...,"method":...}（同时进探针文件） |
 
-关键: 只有被 console.log 说出口的操作才留痕. 变量怎么变、逻辑跑没跑到 - 不打字就不可见.
+关键: 只有被日志函数说出口的操作才留痕. 变量怎么变、逻辑跑没跑到 - 不打字就不可见.
+
+### 2.1 已覆盖的关键路径（查漏补缺清单）
+
+- Luna 调用超时 / 异常 / 错误返回（lunaCall，此前完全静默）；
+- 配置读取失败（loadConfig db find 失败，此前与"无配置"不可区分）；
+- 配置保存失败与 ensureKind 重试结果（此前重试失败也误记 "saveConfig ok"，已修复）；
+- 魔术包发送：burst 调度开始、每一轮 burst 的成败与错误、socket 错误、非法 MAC；
+- 扫描开始 / 超时 / 失败 / 结果数量；
+- 电源订阅注册失败、订阅被取消、重订阅调度；
+- wake / setConfig 被拒绝的原因（功能关闭、缺 MAC）；
+- 进程级崩溃取证（见第 5 节）。
 
 ---
 
@@ -79,29 +97,71 @@ wol_service.js 里任何 console.log(...) / console.error(...)，都会进日志
 
 ---
 
-## 5. 怎么用这份文档做调试
+## 5. 内置排查增强（2026-12 日志系统完善）
 
-### 5.1 想让某个操作被记录 -> 在它那里加一行 console.log
-这是 jail 权限下唯一可靠的主动取证手段。例如在冷启动关键路径上加：
-console.log('[coldstart] service pid=' + process.pid + ' parent chain start');
+### 5.1 内存日志环 + Luna getLogs（不用 SSH 也能看日志）
 
-### 5.2 想确认"系统级操作有没有发生" -> 读 legacy-log 的 B 类记录
+服务端维护最近 300 条日志的内存环（P() 与 LOG() 都会入环），并注册了 Luna 方法：
+
+```sh
+/usr/bin/luna-send-pub -n 1 -f luna://com.woltv.wakepc.service/getLogs '{}'
+```
+
+返回 `{ returnValue, count, logs: [{at, t, level, msg, extra}], probePath, uptimeSec }`，
+默认最近 50 条，可传 `{"limit": N}`（上限 300）。服务活着就能取，不依赖 legacy-log 是否轮转。
+
+### 5.2 发送历史 sendHistory
+
+getStatus 除 lastSend 外新增 `sendHistory`（最近 10 次发送的 at/ok/error/reason），
+用于判断"偶发失败"还是"持续失败"，无需翻日志。
+
+### 5.3 进程崩溃取证
+
+此前进程若抛未捕获异常会静默死掉、一条日志都没有。现在：
+
+- `process.on('uncaughtException')`：消息 + 堆栈前 6 行写入探针文件、日志环与 syslog，然后继续运行（保活优先）；
+- `process.on('unhandledRejection')`：记录被吞掉的 Promise 拒绝；
+- `process.on('exit')`：退出码直写探针文件——即使被系统杀掉，也能在探针里看到"死于何时、何码"。
+
+### 5.4 App 侧日志（js/app.js）
+
+App 端同样有分级日志，行首 `[wakepc-app][级别]`，进 legacy-log（source 为 App 本身），
+并暴露 `window.__wakepcLogs`（最近 150 条）供 DevTools 查看。覆盖：
+
+- 脚本加载、版本号、webOSLaunch / webOSRelaunch 开机触发（bootTrigger）；
+- 所有 Luna 调用的失败 / 超时 / 异常（getStatus 轮询只记失败，避免刷屏）；
+- 扫描 / 保存 / 唤醒 / 选设备 / 功能开关等用户操作及结果；
+- 后台服务横幅重试与最终失败、恢复；
+- `window.onerror` 与未处理 Promise 拒绝。
+
+grep 关键字：`wakepc-app`。
+
+---
+
+## 6. 怎么用这份文档做调试
+
+### 6.1 想让某个操作被记录 -> 在它那里加一行 LOG('info', ...)
+这是 jail 权限下唯一可靠的主动取证手段。失败路径用 LOG('warn'/'error', ...)，会自动双写探针文件。
+冷启动极早期（require 之前/之中）用 P()。
+
+### 6.2 想确认"系统级操作有没有发生" -> 读 legacy-log 的 B 类记录
 - 服务起没起：找 [run-js-service] ... com.woltv.wakepc.service。
 - resident/persist 活动建没建：找 resident activity created / creating activity。
 - tvpower 订阅成没成：找 registered for registerPreparePowerOn。
 
-### 5.3 读日志的姿势（在开发机上，prisoner 身份）
+### 6.3 读日志的姿势（在开发机上，prisoner 身份）
 通过 ares-novacom 在电视上 grep（别用嵌套引号/)，会被 novacom shell 吃掉）：
 ares-novacom --run "grep 'wakepc' /var/log/legacy-log" -d lg
+或直接跑一键脚本 scripts/get-tv-logs.ps1（含 getLogs 与 App 侧日志，共 7 步）。
 
-### 5.4 冷启动排查的现有限制（务必记住）
+### 6.4 冷启动排查的现有限制（务必记住）
 - legacy-log 能记录服务起来之后的事；但开机那段窗口、且服务没起来时，它记不到。
 - initctl.log / bootd.log 不记我们服务 -> 不能靠它们确认 persist 触发。
 - 要抓"服务没起来时"的开机窗口，得靠一个独立于本服务的探针（见项目冷启动综合文档）。
 
 ---
 
-## 6. 附录：日志文件位置与可读性
+## 7. 附录：日志文件位置与可读性
 
 | 路径 | 内容 | prisoner 可读？ | 记我们服务？ |
 | --- | --- | --- | --- |
@@ -110,13 +170,14 @@ ares-novacom --run "grep 'wakepc' /var/log/legacy-log" -d lg
 | /var/log/initctl.log | 服务/应用启动记录 | ✅ | ❌ 不记我们 |
 | /var/log/bootd.log | boot daemon | ✅ | ❌ 不记我们 |
 | /data/log/wol_events.log | 我们自己的事件日志 | ❌ jail 隔离 | — |
-| /var/log/wol_coldstart_probe.log | 冷启动探针文件（P() 直写） | ✅ | ✅ |
+| /var/log/wol_coldstart_probe.log | 冷启动探针 + warn/error 事件 + 崩溃/退出记录（P()/LOG() 直写） | ✅ | ✅ |
 
-探针文件大小保护：`wol_service.js` 的 P() 在每次追加前检查文件大小，超过 256KB 自动清空重写，
-因此探针文件永远不会无限增长（正常速率约每分钟 1 行，256KB 约够记 2 天，滚动覆盖）。
+探针文件大小保护：`wol_service.js` 的 probeAppend() 在每次追加前检查文件大小，超过 256KB 自动清空重写，
+因此探针文件永远不会无限增长（滚动覆盖）。2026-12 起 warn/error 与崩溃信息也写入该文件，
+排查失败原因时优先看它（不依赖 stdout 捕获是否存活）。
 
 权限前提: 开发机通过 deploy.ps1（6 位 Passphrase -> SSH 密钥）登录电视，身份是 jail 用户 prisoner，无 root、无 luna-send、无 dmesg. 本文所有结论都在此权限下实机核实。
 
 ---
 
-*依据设备：lg (LG webOSTV aarch64) · 记录机制经 ares-novacom --run 实机验证 · 最后更新：2026-11*
+*依据设备：lg (LG webOSTV aarch64) · 记录机制经 ares-novacom --run 实机验证 · 最后更新：2026-12（日志系统完善：分级 LOG、getLogs、sendHistory、崩溃取证、App 侧日志）*

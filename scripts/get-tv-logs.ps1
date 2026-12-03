@@ -1,4 +1,4 @@
-﻿# get-tv-logs.ps1 —— 一键拉取 com.woltv.wakepc 的电视日志并做初判
+# get-tv-logs.ps1 —— 一键拉取 com.woltv.wakepc 的电视日志并做初判
 # 用 ares-novacam（deploy 同款），别碰 .ssh\lg_webos 密钥口令。
 $device = 'lg'
 function Run($cmd) {
@@ -7,20 +7,20 @@ function Run($cmd) {
     return ($lines | Select-Object -Last 1)
 }
 
-Write-Host "=== [1/5] 连接验证 ==="
+Write-Host "=== [1/7] 连接验证 ==="
 $a = & ares-device -i --device $device 2>&1 | Out-String
 if ($a -match 'modelName') { Write-Host ("OK: " + (($a -split "`n") | Where-Object { $_ -match 'modelName' } | Select-Object -First 1).Trim()) }
 else { Write-Host ("FAIL: " + $a.Trim()); exit 1 }
 
-Write-Host "`n=== [2/5] 冷启动探针文件 ==="
+Write-Host "`n=== [2/7] 冷启动探针文件 ==="
 $p = Run "cat /var/log/wol_coldstart_probe.log"
 if (-not $p) { Write-Host "不存在 -> A类：服务从未启动过" } else { Write-Host $p }
 
-Write-Host "`n=== [3/5] run-js-service 拉起次数 ==="
+Write-Host "`n=== [3/7] run-js-service 拉起次数 ==="
 $n = Run "grep -c 'run-js-service] FULL_SERVICE_NAME com.woltv.wakepc.service' /var/log/legacy-log"
 if ($n -and $n.Trim() -match '^\d+$') { Write-Host ("拉起次数: " + $n.Trim()) } else { Write-Host ("无法解析") }
 
-Write-Host "`n=== [4/5] 服务当前状态 ==="
+Write-Host "`n=== [4/7] 服务当前状态 ==="
 $s = Run "/usr/bin/luna-send-pub -n 1 -f luna://com.woltv.wakepc.service/getStatus '{}'"
 if ($s -match 'uptimeSec') {
     if ($s -match '"uptimeSec":\s*(\d+)')   { Write-Host ("uptimeSec: " + $Matches[1]) }
@@ -28,7 +28,25 @@ if ($s -match 'uptimeSec') {
     if ($s -match '"eventCount":\s*(\d+)')   { Write-Host ("power.eventCount: " + $Matches[1]) }
 } else { Write-Host ("getStatus 无有效返回（服务当前未响应）") }
 
-Write-Host "`n=== [5/5] 最近日志 ==="
+Write-Host "`n=== [5/7] 服务内存日志环（getLogs，最近 15 条） ==="
+$g = Run "/usr/bin/luna-send-pub -n 1 -f luna://com.woltv.wakepc.service/getLogs '{}'"
+if ($g -match '"returnValue":\s*true') {
+    try {
+        $j = $g | ConvertFrom-Json
+        Write-Host ("内存日志条数: " + $j.count)
+        $j.logs | Select-Object -Last 15 | ForEach-Object {
+            $x = ''
+            if ($_.extra) { $x = ' ' + ($_.extra | ConvertTo-Json -Compress -Depth 4) }
+            Write-Host ($_.t + ' [' + $_.level + '] ' + $_.msg + $x)
+        }
+    } catch { Write-Host $g }
+} else { Write-Host "getLogs 无有效返回（旧版服务无此接口，或服务未响应）" }
+
+Write-Host "`n=== [6/7] App 侧日志（wakepc-app，最近 15 条） ==="
+$ap = Run "grep -i wakepc-app /var/log/legacy-log | tail -n 15"
+if ($ap) { Write-Host $ap } else { Write-Host "(无 App 侧日志：App 可能从未打开过)" }
+
+Write-Host "`n=== [7/7] 最近系统日志 ==="
 $t = Run "tail -n 20 /var/log/legacy-log"
 if ($t) { Write-Host $t } else { Write-Host "(空)" }
 

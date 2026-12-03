@@ -7,9 +7,10 @@ var _PROBE_PATH = '/var/log/wol_coldstart_probe.log';
 // once it exceeds this size it is truncated before the next append.
 var _PROBE_MAX_BYTES = 256 * 1024;
 var _PROBE_FS = null;
-function P(m, extra) {
+
+// Shared path-B writer: append one line to the probe file with a hard size cap.
+function probeAppend(line) {
     try {
-        var line = new Date().toISOString() + ' [probe] ' + m + (extra ? ' ' + JSON.stringify(extra) : '');
         if (!_PROBE_FS) { try { _PROBE_FS = require('fs'); } catch (e) {} }
         if (_PROBE_FS) {
             try {
@@ -19,9 +20,67 @@ function P(m, extra) {
             try { _PROBE_FS.appendFileSync(_PROBE_PATH, line + '\n'); } catch (e) {}
         }
     } catch (e) {}
-    try { process.stdout.write('[coldstart] ' + m + (extra ? ' ' + JSON.stringify(extra) : '') + '\n'); } catch (e) {}
-
 }
+
+// ===== In-memory log ring =====
+// Kept so logs can be queried over Luna (getLogs) without SSH access.
+var LOG_RING_MAX = 300;
+var logRing = [];
+
+function fmtExtra(extra) {
+    if (extra === undefined || extra === null) { return ''; }
+    try { return ' ' + JSON.stringify(extra); } catch (e) { return ' [unserializable]'; }
+}
+
+function ringPush(level, msg, extra) {
+    try {
+        var entry = { at: Date.now(), t: new Date().toISOString(), level: level, msg: String(msg) };
+        if (extra !== undefined && extra !== null) { entry.extra = extra; }
+        logRing.push(entry);
+        if (logRing.length > LOG_RING_MAX) { logRing.shift(); }
+    } catch (e) {}
+}
+
+// P(): cold-start probe, kept for compatibility with existing docs/scripts.
+// Writes path B (probe file) + path A (stdout) and feeds the log ring.
+function P(m, extra) {
+    probeAppend(new Date().toISOString() + ' [probe] ' + m + fmtExtra(extra));
+    ringPush('probe', m, extra);
+    try { process.stdout.write('[coldstart] ' + m + fmtExtra(extra) + '\n'); } catch (e) {}
+}
+
+// LOG(): unified leveled logger for runtime events.
+// info -> console only (path A); warn/error -> console + probe file (path B),
+// so failures leave a trace even when stdout capture is broken.
+function LOG(level, msg, extra) {
+    ringPush(level, msg, extra);
+    var text = '[wakepc][' + level + '] ' + msg + fmtExtra(extra);
+    try {
+        if (level === 'error') { console.error(text); } else { console.log(text); }
+    } catch (e) {}
+    if (level === 'warn' || level === 'error') {
+        probeAppend(new Date().toISOString() + ' [' + level + '] ' + msg + fmtExtra(extra));
+    }
+}
+
+// Crash forensics: an uncaught exception used to kill the service silently.
+// Now it is always recorded (probe file + ring + syslog). We log and keep
+// running: for an appliance-style wake service, staying alive beats exiting.
+process.on('uncaughtException', function (err) {
+    var info = {
+        message: String(err && err.message || err),
+        stack: err && err.stack ? String(err.stack).split('\n').slice(0, 6).join(' | ') : ''
+    };
+    P('UNCAUGHT EXCEPTION', info);
+    LOG('error', 'uncaughtException', info);
+});
+process.on('unhandledRejection', function (reason) {
+    LOG('error', 'unhandledRejection', { reason: String(reason && reason.message || reason) });
+});
+process.on('exit', function (code) {
+    probeAppend(new Date().toISOString() + ' [probe] process exit code=' + code);
+});
+
 P('module load start');
 var Service = require('webos-service');   P('require webos-service ok')
 var dgram = require('dgram');             P('require dgram ok')
@@ -87,14 +146,31 @@ function rememberEvent(text) {
 function lunaCall(uri, method, parameters, cb, timeoutMs) {
     var called = false;
     var timer = setTimeout(function () {
-        if (!called) { called = true; cb({ returnValue: false, errorText: 'luna timeout' }); }
+        if (!called) {
+            called = true;
+            LOG('warn', 'luna timeout', { uri: uri, method: method, timeoutMs: timeoutMs || 5000 });
+            cb({ returnValue: false, errorText: 'luna timeout' });
+        }
     }, timeoutMs || 5000);
     try {
         service.call(uri + '/' + method, parameters, function (message) {
-            if (!called) { called = true; clearTimeout(timer); cb(message.payload || { returnValue: false }); }
+            if (!called) {
+                called = true;
+                clearTimeout(timer);
+                var payload = message.payload || { returnValue: false };
+                if (payload.returnValue === false && payload.errorText) {
+                    LOG('warn', 'luna error response', { uri: uri, method: method, errorText: payload.errorText });
+                }
+                cb(payload);
+            }
         });
     } catch (e) {
-        if (!called) { called = true; clearTimeout(timer); cb({ returnValue: false, errorText: String(e && e.message || e) }); }
+        if (!called) {
+            called = true;
+            clearTimeout(timer);
+            LOG('error', 'luna call threw', { uri: uri, method: method, error: String(e && e.message || e) });
+            cb({ returnValue: false, errorText: String(e && e.message || e) });
+        }
     }
 }
 
@@ -132,6 +208,10 @@ function loadConfig(cb) {
         if (res && res.returnValue && res.results && res.results.length > 0) {
             raw = res.results[0];
         }
+        if (!res || res.returnValue === false) {
+            // Previously silent: a db failure looked identical to "no config yet".
+            LOG('error', 'loadConfig db find failed, falling back to defaults', { errorText: (res && res.errorText) || 'no response' });
+        }
         configCache = raw || {};
         var loaded = fullConfig(configCache);
         P('loadConfig db', { mac: loaded.mac, enableWake: loaded.enableWake });
@@ -158,10 +238,17 @@ function saveConfig(cfg, cb) {
                     P('saveConfig ok');
                     cb(null, fullConfig(configCache));
                 } else {
+                    LOG('warn', 'saveConfig put failed, ensureKind + retry', { errorText: (res && res.errorText) || 'no response' });
                     ensureKind(function () {
                         dbCall('put', { objects: [obj] }, function (res2) {
-                            P('saveConfig ok');
-                            cb(null, fullConfig(configCache));
+                            if (res2 && res2.returnValue) {
+                                P('saveConfig ok (after ensureKind)');
+                                cb(null, fullConfig(configCache));
+                            } else {
+                                // Bug fix: the retry used to report "ok" even when it failed.
+                                LOG('error', 'saveConfig failed after retry', { errorText: (res2 && res2.errorText) || 'no response' });
+                                cb({ errorText: '保存配置失败: ' + ((res2 && res2.errorText) || 'db put failed') });
+                            }
                         });
                     });
                 }
@@ -358,6 +445,7 @@ var PACKET_GAP_MS = 150;
 function sendWOLWhenNetworkReady(cfg, cb) {
     var burstIndex = 0;
     var firstReported = false;
+    LOG('info', 'wol burst schedule start', { mac: cfg && cfg.mac, ip: cfg && cfg.ip, bursts: SEND_BURST_DELAYS_MS.length });
 
     function reportFirst(err) {
         if (firstReported) { return; }
@@ -375,6 +463,14 @@ function sendWOLWhenNetworkReady(cfg, cb) {
                 if (err) { burstErr = err; } else { burstOk = true; }
                 remaining--;
                 if (remaining > 0) { setTimeout(one, PACKET_GAP_MS); return; }
+                // Per-burst trace: essential for re-checking deep-suspend packet
+                // loss (which burst landed, which failed and why).
+                LOG(burstOk ? 'info' : 'warn', 'wol burst done', {
+                    burst: burstIndex,
+                    atMs: SEND_BURST_DELAYS_MS[burstIndex],
+                    ok: burstOk,
+                    error: burstErr ? String(burstErr.message || burstErr) : ''
+                });
                 // First burst decides the prompt callback result; later bursts
                 // are fire-and-forget insurance and never re-invoke cb.
                 if (burstIndex === 0) { reportFirst(burstOk ? null : burstErr); }
@@ -396,6 +492,7 @@ function sendWOL(cfg, cb) {
     try {
         packet = buildMagicPacket(cfg.mac);
     } catch (e) {
+        LOG('error', 'buildMagicPacket failed', { mac: cfg && cfg.mac, error: String(e && e.message || e) });
         cb(e);
         return;
     }
@@ -413,8 +510,7 @@ function sendWOL(cfg, cb) {
     }
 
     socket.on('error', function (err) {
-        console.log('wol socket error: ' + (err && err.message || err));
-        P('sendWOL socket error', { error: err && err.message || String(err) });
+        LOG('error', 'wol socket error', { host: host, port: port, error: String(err && err.message || err) });
     });
     socket.bind(function () {
         var broadcastOn = cfg.broadcast !== false;
@@ -425,29 +521,35 @@ function sendWOL(cfg, cb) {
         try {
             socket.send(packet, 0, packet.length, port, host, function (err) {
                 if (err) {
-                    console.log('wol send error: ' + (err.message || err));
+                    LOG('error', 'wol send error', { host: host, port: port, error: String(err.message || err) });
                     finish(err);
                 } else {
-                    console.log('magic packet sent OK');
+                    LOG('info', 'magic packet sent OK', { host: host, port: port });
                     finish(null);
                 }
             });
         } catch (e) {
-            console.log('wol send threw: ' + (e && e.message || e));
+            LOG('error', 'wol send threw', { host: host, port: port, error: String(e && e.message || e) });
             finish(e);
         }
     });
 }
 
+// Recent send history (ring of 10) so a failure pattern is visible in
+// getStatus/getLogs, not just the single most recent attempt.
+var sendHistory = [];
+
 function recordSend(ok, error, reason) {
     lastSend = { at: Date.now(), ok: ok, error: error || '', reason: reason || '' };
+    sendHistory.push({ at: lastSend.at, ok: ok, error: error || '', reason: reason || '' });
+    if (sendHistory.length > 10) { sendHistory.shift(); }
 }
 
 function sendMagicPacket(cfg, reason, cb) {
     if (!cfg) { cfg = JSON.parse(JSON.stringify(DEFAULT_CONFIG)); }
     sendWOLWhenNetworkReady(cfg, function (err) {
         recordSend(!err, err && err.message, reason);
-        console.log('magic packet sent reason=' + reason + ' ok=' + !err + (err ? ' error=' + err.message : ''));
+        LOG(err ? 'error' : 'info', 'magic packet sent reason=' + reason + ' ok=' + !err, err ? { error: String(err.message || err) } : null);
         rememberEvent('发送魔术包 ' + (err ? '失败' : '成功'));
         if (cb) { cb(err); }
     });
@@ -459,7 +561,7 @@ function ackPowerPrepare(ackMethod, triggerMethod, timestamp) {
         ack: true,
         timestamp: String(timestamp || Date.now())
     }, function (res) {
-        console.log('ack ' + ackMethod + ' for ' + triggerMethod + ': ' + JSON.stringify(res));
+        LOG('info', 'ack ' + ackMethod + ' for ' + triggerMethod, { returnValue: res && res.returnValue, errorText: (res && res.errorText) || '' });
     }, 3000);
 }
 
@@ -470,14 +572,14 @@ function triggerWake(reason, detail) {
     if (!FEATURE.wake) { P('triggerWake skipped: feature off'); return; }
     var now = Date.now();
     if (now - lastTriggerAt < 30000) {
-        console.log('power trigger ignored (duplicate): ' + reason);
+        LOG('info', 'power trigger ignored (duplicate)', { reason: reason, sinceLastMs: now - lastTriggerAt });
         return;
     }
     lastTriggerAt = now;
     power.eventCount++;
     power.lastEvent = { reason: reason, at: now, detail: detail || null };
     rememberEvent(reason + ' @ ' + nowIso());
-    console.log('power trigger: ' + reason + ' detail=' + JSON.stringify(detail || null));
+    LOG('info', 'power trigger: ' + reason, { detail: detail || null });
     loadConfig(function (err, cfg) {
         P('triggerWake config loaded', { mac: cfg && cfg.mac, enableWake: cfg && cfg.enableWake });
         sendMagicPacket(cfg, reason, function () { });
@@ -500,7 +602,7 @@ function registerPowerTrigger(trigger) {
         });
     } catch (e) {
         state.error = String(e && e.message || e);
-        console.log('subscribe ' + trigger.method + ' failed: ' + state.error);
+        LOG('error', 'subscribe ' + trigger.method + ' failed', { error: state.error });
         return;
     }
     subscription.on('response', function (message) {
@@ -508,12 +610,12 @@ function registerPowerTrigger(trigger) {
         if (payload.subscribed === true && !state.subscribed) {
             state.subscribed = true;
             state.error = '';
-            console.log('registered for ' + trigger.method);
-        P('power trigger registered', { method: trigger.method });
+            LOG('info', 'registered for ' + trigger.method);
+            P('power trigger registered', { method: trigger.method });
             return;
         }
         state.events++;
-        console.log('power event ' + trigger.method + ': ' + JSON.stringify(payload));
+        LOG('info', 'power event ' + trigger.method, payload);
         if (!trigger.wake) { return; }
         ackPowerPrepare(trigger.ack, trigger.method, payload.timestamp);
         rememberEvent('收到 ' + trigger.method);
@@ -521,8 +623,7 @@ function registerPowerTrigger(trigger) {
     });
     subscription.on('cancel', function () {
         state.subscribed = false;
-        P('power trigger cancelled', { method: trigger.method });
-        console.log('subscription cancelled: ' + trigger.method);
+        LOG('warn', 'subscription cancelled: ' + trigger.method);
         setTimeout(function () { P('power trigger resubscribe scheduled'); registerPowerTrigger(trigger); }, 5000);
     });
 }
@@ -544,7 +645,7 @@ function ensurePowerTriggers() {
         powerWatchdog = setInterval(function () {
             if (wakeStarted) { registerPowerTriggers(); }
         }, 60 * 1000);
-        console.log('power watchdog started');
+        LOG('info', 'power watchdog started');
     }
 }
 
@@ -565,7 +666,7 @@ function registerIncomingHooks() {
     hooks.forEach(function (hook) {
         service.register(hook.method, function (message) {
             var payload = (message && message.payload) || {};
-            console.log('incoming ' + hook.method + ': ' + JSON.stringify(payload));
+            LOG('info', 'incoming ' + hook.method, payload);
             message.respond({ returnValue: true, received: hook.method });
             if (hook.wake) {
                 ackPowerPrepare(hook.ack, hook.method, payload.timestamp);
@@ -586,14 +687,13 @@ function keepResident() {
             resident.at = Date.now();
             resident.error = '';
             resident.activityId = (activity && activity.activityId) || '';
-            console.log('resident activity created: ' + JSON.stringify(activity));
+            LOG('info', 'resident activity created', { activityId: resident.activityId });
             P('resident created', { activityId: resident.activityId });
         });
     } catch (e) {
         resident.ok = false;
         resident.error = String(e && e.message || e);
-        console.log('resident activity failed: ' + resident.error);
-        P('resident create threw', { error: resident.error });
+        LOG('error', 'resident activity failed', { error: resident.error });
     }
 }
 
@@ -615,10 +715,10 @@ function ensurePersistActivity() {
         var p = res || {};
         P('persist callback', { returnValue: p.returnValue, subscribed: p.subscribed, errorText: p.errorText || '' });
         if (p.returnValue === false) {
-            console.log('persist activity create failed: ' + (p.errorText || ''));
-            P('persist CREATE FAILED', { errorText: p.errorText || '' });
+            LOG('error', 'persist activity create failed', { errorText: p.errorText || '' });
         } else {
-            console.log('persist activity created');
+            LOG('info', 'persist activity created');
+            P('persist created', { activityId: p.activityId || '' });
         }
     }, 8000);
 }
@@ -631,7 +731,7 @@ function startWakeFeature() {
     keepResident();
     ensurePersistActivity();
     ensurePowerTriggers();
-    console.log('wake feature enabled');
+    LOG('info', 'wake feature enabled');
     P('wake feature enabled');
 }
 
@@ -646,7 +746,8 @@ function stopWakeFeature() {
         }
     }
     maybeStopPowerTriggers();
-    console.log('wake feature disabled');
+    LOG('info', 'wake feature disabled');
+    P('wake feature disabled');
 }
 
 // Read the feature switch from a config doc and start/stop accordingly.
@@ -654,7 +755,7 @@ function syncFeatures(cfg) {
     if (!cfg || cfg.enableWake !== false) { startWakeFeature(); } else { stopWakeFeature(); }
 }
 P('module entry: registering hooks + loading config');
-console.log('[coldstart] service pid=' + process.pid + ' uptimeSec=' + Math.round((Date.now() - startedAt) / 1000));
+LOG('info', 'service started', { pid: process.pid, node: process.version });
 P('registerIncomingHooks done');
 registerIncomingHooks();
 loadConfig(function (err, cfg) {
@@ -666,6 +767,7 @@ service.register('wake', function (message) {
     var p = message.payload || {};
     P('wake handler received', { reason: p.reason || 'boot', hasMac: !!p.mac });
     if (!FEATURE.wake) {
+        LOG('warn', 'wake rejected: feature off', { reason: p.reason || 'boot' });
         message.respond({ returnValue: false, errorText: '魔术包唤醒功能已关闭', errorCode: -2 });
         return;
     }
@@ -705,6 +807,7 @@ service.register('setConfig', function (message) {
     P('setConfig request', { mac: p.mac, enableWake: p.enableWake });
     try {
         if (!p.mac) {
+            LOG('warn', 'setConfig rejected: mac is required');
             message.respond({ returnValue: false, errorText: 'mac is required' });
             return;
         }
@@ -718,6 +821,7 @@ service.register('setConfig', function (message) {
             }
         });
     } catch (e) {
+        LOG('error', 'setConfig threw', { error: String(e && e.message || e) });
         message.respond({ returnValue: false, errorText: String(e && e.message || e) });
     }
 });
@@ -726,6 +830,7 @@ service.register('getStatus', function (message) {
     message.respond({
         returnValue: true,
         lastSend: lastSend,
+        sendHistory: sendHistory,
         startedAt: startedAt,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
         resident: resident,
@@ -734,11 +839,27 @@ service.register('getStatus', function (message) {
     });
 });
 
+// Query the in-memory log ring over Luna — no SSH / ares-novacom needed.
+// params: { limit?: number }  (default 50, capped at LOG_RING_MAX)
+service.register('getLogs', function (message) {
+    var p = message.payload || {};
+    var limit = (typeof p.limit === 'number' && p.limit > 0) ? Math.min(p.limit, LOG_RING_MAX) : 50;
+    message.respond({
+        returnValue: true,
+        count: logRing.length,
+        logs: logRing.slice(-limit),
+        probePath: _PROBE_PATH,
+        uptimeSec: Math.round((Date.now() - startedAt) / 1000)
+    });
+});
+
 service.register('scan', function (message) {
+    LOG('info', 'scan start');
     var responded = false;
     var timer = setTimeout(function () {
         if (!responded) {
             responded = true;
+            LOG('warn', 'scan timed out (45s)');
             message.respond({ returnValue: false, errorText: 'scan timed out' });
         }
     }, 45000);
@@ -748,6 +869,7 @@ service.register('scan', function (message) {
         responded = true;
         clearTimeout(timer);
         if (err) {
+            LOG('error', 'scan failed', { error: String(err.errorText || err) });
             message.respond({ returnValue: false, errorText: String(err.errorText || err) });
         } else {
             P('scan', { count: (res.devices && res.devices.length) || 0, localIp: res.localIp });

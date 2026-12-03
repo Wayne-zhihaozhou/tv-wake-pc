@@ -32,6 +32,11 @@
                     "public": true
                 },
                 {
+                    "name": "getLogs",
+                    "description": "Return recent in-memory service logs for troubleshooting",
+                    "public": true
+                },
+                {
                     "name": "registerPreparePowerOn",
                     "description": "Receive TV prepare-power-on notifications",
                     "public": true
