@@ -95,7 +95,7 @@ ares 系列工具不支持绑源地址，只能沿用部署脚本那套中继：
 | `ares-shell` | ❌ | `This command is not supported by current profile` |
 | `ares-pull` / `ares-push` | ❌ | 同上。**想读电视上的文件请用 §2.1 的 ssh** |
 
-> 连带影响：`deploy.ps1` 的 `-TestWake` 开关依赖 `ares-shell`，**在电视上永远是无效代码**。要触发服务，用 ssh 跑 `luna-send-pub`（见 §5.3）。
+> 连带影响：`deploy.ps1` 的 `-TestWake` 开关旧版依赖 `ares-shell`，曾是无效代码；现已改为经 `ares-novacom --run` 跑 `luna-send-pub`（见 §5.3）。手动调试要触发服务，同样用 `luna-send-pub`。
 
 ## 3. 电视文件系统实测地图
 
