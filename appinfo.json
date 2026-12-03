@@ -1,7 +1,7 @@
 {
     "id": "com.woltv.wakepc",
-    "version": "0.0.12",
-    "buildHash": "446911f",
+    "version": "0.0.13",
+    "buildHash": "16fdf3e",
     "vendor": "WOL TV",
     "type": "web",
     "main": "index.html",
