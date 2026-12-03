@@ -24,7 +24,6 @@ var net = require('net');                 P('require net ok')
 var SERVICE_NAME = 'com.woltv.wakepc.service';
 var DB_URI = 'luna://com.palm.db';
 var KIND = 'com.woltv.wakepc:1';
-var CONN_URI = 'luna://com.webos.service.connectionmanager';
 var TVPOWER_URI = 'luna://com.webos.service.tvpower/power';
 var ACTIVITY_URI = 'luna://com.palm.activitymanager';
 
@@ -314,84 +313,73 @@ function buildMagicPacket(mac) {
     return packet;
 }
 
-// How often to re-check network readiness while waiting to send.
-var NET_CHECK_INTERVAL_MS = 4000;
-// Total time to wait for the network to come up before giving up on this trigger.
-var NET_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
-// After the network reports ready, how many times to send the magic packet and
-// how long between attempts. Cold boot frequently reports "connected" a moment
-// before the NIC can actually emit broadcasts, so a single early send is often
-// lost — sending several times over a short window makes cold-start wake reliable.
-var SEND_RETRY_COUNT = 4;
-var SEND_RETRY_GAP_MS = 1000;
+// ===== Magic-packet send strategy (robust against deep-suspend resume) =====
+// Field evidence (2026-12-03, OLED55G6PCA, WiFi wlan0): after a long off the TV
+// drops into deep "Suspend" (NOT quick-start Active Standby). On resume the WiFi
+// driver fully re-initializes, but connectionmanager still reports the STALE
+// pre-suspend "connected" state. Measured timeline on the failing power-on:
+//   11:21:38.130  service fired the magic packet (UDP callback "OK")
+//   11:21:38.486  wpa_supplicant CTRL-EVENT-DISCONNECTED  (radio drops AFTER send)
+//   11:21:39.66   CTRL-EVENT-CONNECTED (re-associated)
+//   11:21:41.5+   DHCP / network actually usable
+// So the single packet was queued ~3.5s before the network was truly up and was
+// lost. A UDP send callback "OK" only means the packet was queued to the socket,
+// NOT that it left the radio. The old logic gated on one (stale) "connected"
+// report and stopped at the first locally-"successful" send -> exactly one lost
+// packet. Short offs stay in Active Standby (WiFi stays associated) so the single
+// send worked; long offs fall to Suspend and probabilistically failed.
+//
+// Fix: do NOT gate on a single possibly-stale "connected" report and do NOT stop
+// at the first local "success". Fire a spread-out burst schedule from the trigger
+// moment, front-loaded to cover the measured ~3-4s WiFi re-init window, with a
+// sparse tail as insurance for slower (cold-boot) networking. Keep sending
+// regardless of individual local results; once the NIC is truly up a later burst
+// lands. Scheduling uses setTimeout (monotonic in libuv) so the NTP wall-clock
+// jump after resume (clock was ~18h stale at the trigger) cannot break timing.
+//
+// Delays are ms from the trigger; each burst sends PACKETS_PER_BURST packets.
+var SEND_BURST_DELAYS_MS = [0, 800, 1600, 2800, 4500, 7000, 11000, 18000, 30000, 50000, 75000, 100000];
+var PACKETS_PER_BURST = 3;
+var PACKET_GAP_MS = 150;
 
-function isConnectedPayload(res) {
-    if (!res) { return false; }
-    var state = String(res.state || '').toLowerCase();
-    var inetState = String(res.internetConnectionState || '').toLowerCase();
-    return res.connected === true || res.connected === 'connected' ||
-        (res.wired && (res.wired.connected === true ||
-            String(res.wired.state || '').toLowerCase() === 'connected')) ||
-        (res.wifi && (res.wifi.connected === true ||
-            String(res.wifi.state || '').toLowerCase() === 'connected')) ||
-        state === 'connected' || state === 'ipv4' || state === 'ipv6' ||
-        inetState === 'connected';
-}
-
-function networkReady(cb) {
-    lunaCall(CONN_URI, 'getStatus', {}, function (res) {
-        cb(isConnectedPayload(res));
-    }, 3000);
-}
-
+// Send the magic packet on a bounded burst schedule. The caller's callback is
+// invoked after the FIRST burst so Luna callers / the UI get a prompt response,
+// while the remaining insurance bursts continue in the background to guarantee
+// actual delivery once the network is truly ready. Duplicate WOL packets are
+// harmless: an already-awake PC simply ignores them.
 function sendWOLWhenNetworkReady(cfg, cb) {
-    var deadline = Date.now() + NET_CHECK_TIMEOUT_MS;
-    var done = false;
+    var burstIndex = 0;
+    var firstReported = false;
 
-    function finish(err) {
-        if (done) { return; }
-        done = true;
+    function reportFirst(err) {
+        if (firstReported) { return; }
+        firstReported = true;
         if (cb) { cb(err); }
     }
 
-    // Wait until the network reports connected, then send the magic packet a few
-    // times with a short gap. The first "connected" moment after cold boot is
-    // often premature, so we keep retrying for a short window instead of sending
-    // only once. Returns as soon as one attempt succeeds; otherwise fails after
-    // all attempts are exhausted.
-    function sendWithRetry(remaining) {
-        if (remaining <= 0) {
-            finish(new Error('magic packet failed after ' + SEND_RETRY_COUNT + ' attempts'));
-            return;
+    function doBurst() {
+        if (burstIndex >= SEND_BURST_DELAYS_MS.length) { return; }
+        var remaining = PACKETS_PER_BURST;
+        var burstOk = false;
+        var burstErr = null;
+        function one() {
+            sendWOL(cfg, function (err) {
+                if (err) { burstErr = err; } else { burstOk = true; }
+                remaining--;
+                if (remaining > 0) { setTimeout(one, PACKET_GAP_MS); return; }
+                // First burst decides the prompt callback result; later bursts
+                // are fire-and-forget insurance and never re-invoke cb.
+                if (burstIndex === 0) { reportFirst(burstOk ? null : burstErr); }
+                burstIndex++;
+                if (burstIndex < SEND_BURST_DELAYS_MS.length) {
+                    var gap = SEND_BURST_DELAYS_MS[burstIndex] - SEND_BURST_DELAYS_MS[burstIndex - 1];
+                    setTimeout(doBurst, Math.max(0, gap));
+                }
+            });
         }
-        sendWOL(cfg, function (err) {
-            if (err) {
-                console.log('wol attempt failed: ' + (err.message || err));
-                setTimeout(function () { sendWithRetry(remaining - 1); }, SEND_RETRY_GAP_MS);
-            } else {
-                console.log('magic packet sent OK');
-                finish(null);
-            }
-        });
+        one();
     }
-
-    function checkAndSend() {
-        if (Date.now() > deadline) {
-            finish(new Error('network not ready within 5 minutes'));
-            return;
-        }
-        networkReady(function (ok) {
-            P('network ready', { ok: ok });
-            if (done) { return; }
-            if (ok) {
-                sendWithRetry(SEND_RETRY_COUNT);
-                P('start sending magic packet');
-            } else {
-                setTimeout(checkAndSend, NET_CHECK_INTERVAL_MS);
-            }
-        });
-    }
-    checkAndSend();
+    doBurst();
 }
 
 function sendWOL(cfg, cb) {
