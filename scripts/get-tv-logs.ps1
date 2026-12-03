@@ -2,9 +2,17 @@
 # 用 ares-novacam（deploy 同款），别碰 .ssh\lg_webos 密钥口令。
 $device = 'lg'
 function Run($cmd) {
-    $out = (& ares-novacom --device $device --run $cmd 2>$null | Out-String)
-    $lines = ($out -split "`r?`n" | Where-Object { $_.Trim() -ne '' -and $_ -notmatch 'Set target device' })
-    return ($lines | Select-Object -Last 1)
+    # 返回全部行：luna-send-pub 的 JSON 是多行美化输出，只取末行会解析失败。
+    # 电视 sshd 对密集连接偶发节流，失败时短暂退避重试。
+    $txt = ''
+    for ($try = 1; $try -le 3; $try++) {
+        $out = (& ares-novacom --device $device --run $cmd 2>$null | Out-String)
+        $lines = ($out -split "`r?`n" | Where-Object { $_.Trim() -ne '' -and $_ -notmatch 'Set target device' })
+        $txt = ($lines -join "`n")
+        if ($txt -and $txt -notmatch 'ERR!') { return $txt }
+        Start-Sleep -Milliseconds 800
+    }
+    return $txt
 }
 
 Write-Host "=== [1/7] 连接验证 ==="
@@ -16,18 +24,24 @@ Write-Host "`n=== [2/7] 冷启动探针文件 ==="
 # 固件 43.22.38 起 /var/log 只读，探针自动降级到服务目录（两处都查）
 $p = Run "cat /var/log/wol_coldstart_probe.log"
 if (-not $p) { $p = Run "cat /media/developer/apps/usr/palm/services/com.woltv.wakepc.service/wol_coldstart_probe.log" }
-if (-not $p) { Write-Host "两处均不存在 -> A类：服务从未启动过" } else { Write-Host $p }
+if (-not $p) { Write-Host "两处均不存在 -> A类：服务从未启动过" } else { Write-Host (($p -split "`n" | Select-Object -Last 20) -join "`n") }
 
 Write-Host "`n=== [3/7] run-js-service 拉起次数 ==="
-$n = Run "grep -c 'run-js-service] FULL_SERVICE_NAME com.woltv.wakepc.service' /var/log/legacy-log"
+# 实机格式 FULL_SERVICE_NAME 后是双空格，用 .* 宽松匹配避免失配
+$n = Run "grep -c 'run-js-service.*com.woltv.wakepc.service' /var/log/legacy-log"
 if ($n -and $n.Trim() -match '^\d+$') { Write-Host ("拉起次数: " + $n.Trim()) } else { Write-Host ("无法解析") }
 
 Write-Host "`n=== [4/7] 服务当前状态 ==="
 $s = Run "/usr/bin/luna-send-pub -n 1 -f luna://com.woltv.wakepc.service/getStatus '{}'"
 if ($s -match 'uptimeSec') {
-    if ($s -match '"uptimeSec":\s*(\d+)')   { Write-Host ("uptimeSec: " + $Matches[1]) }
-    if ($s -match '"ok":\s*(true|false)')    { Write-Host ("resident.ok: " + $Matches[1]) }
-    if ($s -match '"eventCount":\s*(\d+)')   { Write-Host ("power.eventCount: " + $Matches[1]) }
+    try {
+        # 用 JSON 解析取字段：正则会先匹配到 lastSend.ok 而非 resident.ok
+        $sj = $s | ConvertFrom-Json
+        Write-Host ("uptimeSec: " + $sj.uptimeSec)
+        Write-Host ("resident.ok: " + $sj.resident.ok)
+        Write-Host ("power.eventCount: " + $sj.power.eventCount)
+        if ($sj.lastSend -and $sj.lastSend.at) { Write-Host ("lastSend: ok=" + $sj.lastSend.ok + " reason=" + $sj.lastSend.reason) }
+    } catch { Write-Host ("getStatus 解析失败: " + $_.Exception.Message) }
 } else { Write-Host ("getStatus 无有效返回（服务当前未响应）") }
 
 Write-Host "`n=== [5/7] 服务内存日志环（getLogs，最近 15 条） ==="
@@ -39,7 +53,9 @@ if ($g -match '"returnValue":\s*true') {
         $j.logs | Select-Object -Last 15 | ForEach-Object {
             $x = ''
             if ($_.extra) { $x = ' ' + ($_.extra | ConvertTo-Json -Compress -Depth 4) }
-            Write-Host ($_.t + ' [' + $_.level + '] ' + $_.msg + $x)
+            # PS7.7 的 ConvertFrom-Json 会把 ISO 时间串转成 DateTime，
+            # DateTime + 字符串会抛 TimeSpan 转换异常，必须用 -f 格式化
+            Write-Host ('{0} [{1}] {2}{3}' -f $_.t, $_.level, $_.msg, $x)
         }
     } catch { Write-Host $g }
 } else { Write-Host "getLogs 无有效返回（旧版服务无此接口，或服务未响应）" }
