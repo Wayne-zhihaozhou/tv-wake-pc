@@ -3,21 +3,41 @@
 //   path A: console.log -> webOS logsvc -> /var/log/legacy-log  (needs stdout capture alive)
 //   path B: appendFileSync -> /var/log/wol_coldstart_probe.log  (survives if stdout routing broke)
 var _PROBE_PATH = '/var/log/wol_coldstart_probe.log';
+// Firmware 43.22.38 turned /tmp/var/log read-only (dr-xr-xr-x), so the primary
+// probe path can fail. Fall back to the service's own directory, which is
+// writable by the service and readable by prisoner over SSH.
+var _PROBE_PATHS = [_PROBE_PATH, __dirname + '/wol_coldstart_probe.log'];
+var _PROBE_ACTIVE = null;
 // Hard cap so the probe file can never grow unbounded on the TV:
 // once it exceeds this size it is truncated before the next append.
 var _PROBE_MAX_BYTES = 256 * 1024;
 var _PROBE_FS = null;
 
-// Shared path-B writer: append one line to the probe file with a hard size cap.
+// Shared path-B writer: append one line to the first writable probe path,
+// with a hard size cap. The active path is cached but re-probed on failure.
 function probeAppend(line) {
     try {
         if (!_PROBE_FS) { try { _PROBE_FS = require('fs'); } catch (e) {} }
-        if (_PROBE_FS) {
+        if (!_PROBE_FS) { return; }
+        var candidates = _PROBE_ACTIVE ? [_PROBE_ACTIVE].concat(_PROBE_PATHS) : _PROBE_PATHS;
+        for (var i = 0; i < candidates.length; i++) {
+            var p = candidates[i];
+            if (candidates.indexOf(p) !== i) { continue; }
             try {
-                var st = _PROBE_FS.statSync(_PROBE_PATH);
-                if (st.size > _PROBE_MAX_BYTES) { _PROBE_FS.writeFileSync(_PROBE_PATH, ''); }
-            } catch (e) {}
-            try { _PROBE_FS.appendFileSync(_PROBE_PATH, line + '\n'); } catch (e) {}
+                try {
+                    var st = _PROBE_FS.statSync(p);
+                    if (st.size > _PROBE_MAX_BYTES) { _PROBE_FS.writeFileSync(p, ''); }
+                } catch (e) {}
+                _PROBE_FS.appendFileSync(p, line + '\n');
+                if (_PROBE_ACTIVE !== p) {
+                    _PROBE_ACTIVE = p;
+                    if (p !== _PROBE_PATHS[0]) {
+                        ringPush('warn', 'probe fallback path in use', { path: p, primary: _PROBE_PATHS[0] });
+                        try { console.log('[wakepc][warn] probe fallback path in use ' + p); } catch (e) {}
+                    }
+                }
+                return;
+            } catch (e) { /* this path unwritable: try next candidate */ }
         }
     } catch (e) {}
 }
@@ -848,9 +868,22 @@ service.register('getLogs', function (message) {
         returnValue: true,
         count: logRing.length,
         logs: logRing.slice(-limit),
-        probePath: _PROBE_PATH,
+        probePath: _PROBE_ACTIVE || _PROBE_PATHS[0],
+        probeCandidates: _PROBE_PATHS,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000)
     });
+});
+
+// App-side log forwarding: WebAppMgr does NOT capture web-app console.log into
+// legacy-log (verified on firmware 43.22.38), so js/app.js forwards its events
+// here. They are re-emitted through the service logger (syslog + ring + probe)
+// with the "wakepc-app" keyword preserved for grep.
+service.register('appLog', function (message) {
+    var p = message.payload || {};
+    var level = (p.level === 'error' || p.level === 'warn') ? p.level : 'info';
+    var msg = 'wakepc-app ' + String(p.msg || '').slice(0, 500);
+    LOG(level, msg, p.extra === undefined ? null : p.extra);
+    message.respond({ returnValue: true });
 });
 
 service.register('scan', function (message) {

@@ -37,6 +37,11 @@
                     "public": true
                 },
                 {
+                    "name": "appLog",
+                    "description": "Receive forwarded app-side log events (WebAppMgr does not capture app console)",
+                    "public": true
+                },
+                {
                     "name": "registerPreparePowerOn",
                     "description": "Receive TV prepare-power-on notifications",
                     "public": true

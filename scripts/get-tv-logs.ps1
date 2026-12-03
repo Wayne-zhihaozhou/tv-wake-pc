@@ -13,8 +13,10 @@ if ($a -match 'modelName') { Write-Host ("OK: " + (($a -split "`n") | Where-Obje
 else { Write-Host ("FAIL: " + $a.Trim()); exit 1 }
 
 Write-Host "`n=== [2/7] 冷启动探针文件 ==="
+# 固件 43.22.38 起 /var/log 只读，探针自动降级到服务目录（两处都查）
 $p = Run "cat /var/log/wol_coldstart_probe.log"
-if (-not $p) { Write-Host "不存在 -> A类：服务从未启动过" } else { Write-Host $p }
+if (-not $p) { $p = Run "cat /media/developer/apps/usr/palm/services/com.woltv.wakepc.service/wol_coldstart_probe.log" }
+if (-not $p) { Write-Host "两处均不存在 -> A类：服务从未启动过" } else { Write-Host $p }
 
 Write-Host "`n=== [3/7] run-js-service 拉起次数 ==="
 $n = Run "grep -c 'run-js-service] FULL_SERVICE_NAME com.woltv.wakepc.service' /var/log/legacy-log"

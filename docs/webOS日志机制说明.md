@@ -88,7 +88,8 @@ wol_service.js 里任何 console.log(...) / console.error(...)，都会进日志
 | 不会进日志的情况 | 说明 |
 | --- | --- |
 | 没 console.log 的内部逻辑 | 纯代码执行、变量变化，日志里不可见 |
-| 进程早期就崩 | 若 stdout 在 logsvc 接住前就挂，一条都没有（当前这次 10:18 实例就是零条） |
+| **Web App 的 console.log** | 实机核实（43.22.38）：WebAppMgr 不抓 App console 进 legacy-log；本项目已改用 appLog 转发到服务端（见 5.4） |
+| 进程早期就崩 | 若 stdout 在 logsvc 接住前就挂，一条都没有（当前这次 10:18 实例就是零条）；现已有 uncaughtException/exit 钩子兜底（见 5.3） |
 | /data、/mnt 私有文件 | jail 隔离，syslog 读不到；我们自己的事件日志写 /data/log/wol_events.log，prisoner 也读不了 |
 | 内核级细节 | dmesg 对 jail 用户权限拒绝（无 CAP_SYSLOG） |
 | persist / 启动的系统动作 | initctl.log、bootd.log 完全不记我们服务（已实机核实） |
@@ -125,8 +126,12 @@ getStatus 除 lastSend 外新增 `sendHistory`（最近 10 次发送的 at/ok/er
 
 ### 5.4 App 侧日志（js/app.js）
 
-App 端同样有分级日志，行首 `[wakepc-app][级别]`，进 legacy-log（source 为 App 本身），
-并暴露 `window.__wakepcLogs`（最近 150 条）供 DevTools 查看。覆盖：
+**实机核实（固件 43.22.38）：WebAppMgr 不会把 Web App 的 console.log 抓进 legacy-log**
+（legacy-log 里 WebAppMgr 只有 DRM 噪音）。因此 App 端日志通过 Luna 方法 `appLog`
+**转发给服务端**，由服务日志器重新打出（进 syslog + 内存环 + 探针文件），
+legacy-log 中表现为 source `.wakepc.service`、内容含 `wakepc-app` 关键字。
+转发是 fire-and-forget、失败静默（服务挂了不会递归刷日志）。
+App 本地仍保留 console 输出与 `window.__wakepcLogs`（最近 150 条）供 DevTools 查看。覆盖：
 
 - 脚本加载、版本号、webOSLaunch / webOSRelaunch 开机触发（bootTrigger）；
 - 所有 Luna 调用的失败 / 超时 / 异常（getStatus 轮询只记失败，避免刷屏）；
@@ -170,9 +175,15 @@ ares-novacom --run "grep 'wakepc' /var/log/legacy-log" -d lg
 | /var/log/initctl.log | 服务/应用启动记录 | ✅ | ❌ 不记我们 |
 | /var/log/bootd.log | boot daemon | ✅ | ❌ 不记我们 |
 | /data/log/wol_events.log | 我们自己的事件日志 | ❌ jail 隔离 | — |
-| /var/log/wol_coldstart_probe.log | 冷启动探针 + warn/error 事件 + 崩溃/退出记录（P()/LOG() 直写） | ✅ | ✅ |
+| /var/log/wol_coldstart_probe.log | 探针首选路径（**固件 43.22.38 起 /tmp/var/log 只读 dr-xr-xr-x，此路径写入失败**） | ✅ | — |
+| /media/developer/apps/usr/palm/services/com.woltv.wakepc.service/wol_coldstart_probe.log | **探针降级路径（当前实际生效）**：冷启动探针 + warn/error + 崩溃/退出记录 | ✅ | ✅ |
 
-探针文件大小保护：`wol_service.js` 的 probeAppend() 在每次追加前检查文件大小，超过 256KB 自动清空重写，
+探针路径自动降级：probeAppend() 依次尝试首选路径与服务目录，首个可写者生效并缓存；
+实际路径可通过 `getLogs` 返回的 `probePath` 字段确认。降级发生时会记一条
+`probe fallback path in use` 警告。注意：服务目录内的探针文件在**重装/升级应用时会被清掉**，
+跨版本排查请先取回旧文件。
+
+探针文件大小保护：probeAppend() 在每次追加前检查文件大小，超过 256KB 自动清空重写，
 因此探针文件永远不会无限增长（滚动覆盖）。2026-12 起 warn/error 与崩溃信息也写入该文件，
 排查失败原因时优先看它（不依赖 stdout 捕获是否存活）。
 

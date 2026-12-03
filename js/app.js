@@ -49,6 +49,23 @@
         try {
             if (level === 'error') { console.error(line); } else { console.log(line); }
         } catch (e) { }
+        forwardToService(level, msg, extra);
+    }
+
+    // WebAppMgr does NOT capture web-app console output into legacy-log
+    // (verified on firmware 43.22.38), so forward events to the service's
+    // appLog method. Fire-and-forget and silent on failure: logging a forward
+    // failure here would recurse when the service is down.
+    function forwardToService(level, msg, extra) {
+        try {
+            var b = new PalmServiceBridge();
+            b.onservicecallback = function () { return true; };
+            b.call(SERVICE + '/appLog', JSON.stringify({
+                level: level,
+                msg: msg,
+                extra: (extra === undefined ? null : extra)
+            }));
+        } catch (e) { }
     }
 
     window.addEventListener('error', function (ev) {
