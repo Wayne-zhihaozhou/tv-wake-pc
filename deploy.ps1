@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$TvIp       = '192.168.1.4',
     [int]   $TvPort     = 9922,
@@ -38,8 +38,19 @@ trap {
 
 function Pause {
     if ($env:WOL_NO_PAUSE) { return }
-    Write-Host "`n按回车键关闭窗口..." -ForegroundColor Yellow
-    try { $null = Read-Host } catch {}
+    # 双击 .ps1 时若以非交互方式启动，Read-Host 会立即返回导致窗口闪退；
+    # 改用 WinForms 模态对话框阻塞（任何启动方式都能先看结果、再点确定关闭）；
+    # 若运行环境无 WinForms，则回退到 Read-Host。
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [System.Windows.Forms.MessageBox]::Show(
+            "部署已完成，请查看上方结果。`n点击「确定」关闭窗口。",
+            "Wake-on-LAN 电视部署",
+            [System.Windows.Forms.MessageBoxButtons]::OKOnly,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    } catch {
+        Read-Host "`n按回车键关闭窗口..."
+    }
 }
 
 function Invoke-Cleanup {
