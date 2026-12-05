@@ -309,6 +309,16 @@ function Get-Passphrase {
         $p = (Get-Content $pf -Raw).Trim()
         if ($p) { return $p }
     }
+    # 纯自动部署兜底：从 ares 设备配置读取已保存的 Passphrase（无需交互输入）。
+    # 电视 Dev Mode 重启后此值会变，但多数场景下仍有效；失效时再回退到交互提示。
+    try {
+        $cfgPath = Get-ActiveNovacomConfig
+        if ($cfgPath -and (Test-Path $cfgPath)) {
+            foreach ($d in @(Get-Content $cfgPath -Raw | ConvertFrom-Json)) {
+                if ($d.name -eq $Device -and $d.passphrase) { return $d.passphrase.Trim() }
+            }
+        }
+    } catch {}
     $p = Read-Host "请输入电视 Developer Mode 左下角显示的 6 位 Passphrase（区分大小写）"
     if (-not $p) { return $null }
     return $p.Trim()
