@@ -582,13 +582,11 @@
     }
     wireToggle(els.enableWake, '魔术包唤醒功能');
 
-    // ===== Route B：App 拉起 JS 服务 + 零点击唤醒 =====
+    // ===== Route B：App 拉起 JS 服务 =====
     // 实测（2026-12-05 拔电冷启动）：43.22.38 上 persist 活动在开机时同样不派发，
-    // 非 root 无法冷启动自启（见交接文档 §13）。因此兜底策略改为：
-    // **只要本 App 被打开（任何方式、任何时刻），就自动发一次开机魔术包**。
-    // 冷启动后用户只需用遥控器数字键快捷方式（Quick Access）长按打开本 App，
-    // 电脑即被唤醒，无需再点「立即唤醒」。bootWake（persist 拉起，未来固件若
-    // 恢复派发）时额外自动关窗避免遮挡 HDMI；手动打开保持窗口。
+    // 非 root 无法冷启动自启（见交接文档 §13）。手动打开 App 仅拉起服务（不自动
+    // 发包，避免打开 App 改设置时误唤醒电脑；用户已否决"打开即发包"方案）。
+    // bootWake（persist 拉起，未来固件若恢复派发）时自动发包并关窗避免遮挡 HDMI。
     function readLaunchParams() {
         try {
             if (window.PalmSystem && window.PalmSystem.launchParams) {
@@ -605,11 +603,11 @@
         var bootWake = !!(lp && lp.bootWake);
         log('info', 'bootTrigger', { type: ev && ev.type, bootWake: bootWake });
         try {
-            // getStatus 先确保服务就绪（配置已加载），再无条件发一次 wake。
-            // 电脑已开机时会忽略重复魔术包，无副作用；功能开关关闭时服务会拒绝。
+            // getStatus 拉起服务（配置加载就绪）。仅 bootWake（persist 自动拉起）
+            // 时补发开机魔术包；手动打开不自动发包。
             callService('getStatus', {}, 8000)
                 .then(function () {
-                    return callService('wake', { reason: bootWake ? 'boot' : 'appOpen' }, 10000);
+                    if (bootWake) { return callService('wake', { reason: 'boot' }, 10000); }
                 })
                 .catch(function (err) {
                     log('error', 'bootTrigger service call failed', { errorText: err && (err.errorText || err.message) });
