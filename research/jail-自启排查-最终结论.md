@@ -33,14 +33,18 @@ luna-send-pub -n 1 luna://com.webos.applicationManager/addLaunchPoint '{"name":"
 - `launch()` 可用（public），但自定义 LaunchPoint 建不了 → 引用它的 `launch()` 必然 `-308`。
 - **结论：LaunchPoint 作为 jail 开机触发源不可行。**
 
-### 3) ActivityManager create persist（public ACL 过，但 payload 送不进）
+### 3) ActivityManager create persist（public ACL 过；**创建能成功，但 callback 不派发**）
 ```
 luna-send-pub -n 1 luna://com.webos.service.activitymanager/create '{"name":"__probe_persistA","type":{"persist":true},"callback":{"uri":"luna://com.woltv.wakepc.service/wake"}}' < /dev/null
-→ {"errorCode":22,"errorText":"Activity specification not present","returnValue":false}   ← 不是 -1 Denied，ACL 过了
+→ {"errorCode":22,...}   ← 不是 -1 Denied，ACL 过了
 ```
-- errorCode 22（非 -1）= ACL 权限通过、处理器被调用；但 `luna-send-pub` 在本机送不进请求体 → spec 始终缺失。
-- 即便创建成功：jail **不能验证**（`/list` 在 activities.manage 组，public 没有）、**不能删除**、看不到开机触发日志 → 创建了也是孤儿、不可控。
-- `luna-send-pub -i -f ...create` → 挂起超时（等一个永不来的 reply）。
+> **更正（2026-12-05）**：旧结论「luna-send-pub 在本机送不进请求体」**错误**。payload 完全送得进——
+> 当时 errorCode 22 的真因是**缺少 `activity` 包裹层 / `description` / `start`**（正确写法见交接文档 §13）。
+> 用正确 payload 创建**一律成功**并回 activityId。真正的问题是：**43.22.38 上 dev/jail 创建的活动 callback 从不派发**
+> （创建后只发 `event:"start"`，callback 永不执行、从无 `complete`；连白名单 `applicationManager/launch` 也不派发）。
+> 详见 `docs/冷启动-综合交接文档.md` §13.2。
+- 即便创建成功：jail **不能验证**（`/list` 在 activities.manage 组，public 没有）、**不能删除**（非 creator 被拒）、看不到开机触发日志 → 创建了也是孤儿、不可控。
+- `luna-send-pub -i -f ...create`（subscribe:true）能收到 `start` 事件，但**等不到 callback 执行/complete**。
 
 ### 4) tvpower registerPreparePowerOn（public，但服务得先活着）
 ```
@@ -61,8 +65,11 @@ luna-send-pub -n 1 luna://com.webos.service.tvpower/power/registerPreparePowerOn
 
 persist「看门狗」由服务启动后 `ensurePersistActivity()` 才创建（交接 §9.5.3）。开机时没人先 bootstrap 它：
 - jail 不能像 route A 那样用 root 注册 launchService；
-- jail 也不能可靠地外部建一个 persist（payload 送不进 + 建完不可验证/删除）；
-- residentApp（route B）真冷启动不可靠（已实机确认）。
+- jail/服务**能**创建 persist（payload 送得进、创建成功），但 **43.22.38 上 dev 创建的活动 callback 从不派发**（§13.2 坐实）→ 建了也不触发；
+- residentApp（route B）真冷启动落 HDMI 时不拉起（已实机确认）。
+
+> **2026-12-05 更新**：真冷启动（快照被丢弃）时服务不被任何机制拉起是坐实的根因。v0.0.14 押注「boot 时 persist 重水合派发」
+> 这条尚未验证的路径（双 persist + 服务 uptime 自愈 + bootWake 自动关窗），待用户拔电冷启动实测；若仍失败则非 root 路线穷尽。
 
 ---
 
@@ -93,10 +100,11 @@ persist「看门狗」由服务启动后 `ensurePersistActivity()` 才创建（�
 ---
 
 ## 下一步动作清单
-- [ ] 明确用户主场景：真冷开机 vs 待机/快速启动+ 开机（决定要不要走 root route A）。
-- [ ] 若需纯冷启唤醒 → 走 cani.rootmy.tv 判定 → dejavuln U 盘 root → route A setSystemConfig → 重启验证。
-- [ ] 无论哪条：补 persist/resident 保活（修"死不死"），两条路都绕不开。
-- [ ] 不要为验证 jail-created persist 而 reboot（payload 送不进，证明不了什么，且打断用户）。
+- [x] 明确用户主场景：**真冷开机（快照丢弃）服务不被拉起**已坐实（§13）；待机/快速启动+ 走 tvpower 路径 B 可靠。
+- [x] v0.0.14 已部署：双 persist（直发 wake + 白名单 launch）+ 服务 uptime<180s 自愈 + App bootWake 自动关窗。
+- [ ] **用户拔电冷启动实测** v0.0.14：电视关机→拔电 10s→插电→遥控开机，看电脑是否自动醒（§13.5）。
+- [ ] 若仍不醒 → boot 时 persist 派发也被门控 → 非 root 路线穷尽 → 走 cani.rootmy.tv 判定 → dejavuln root → route A setSystemConfig（43.22.38 大概率已封堵，需用户评估）。
+- [ ] 更正：旧「payload 送不进」论断作废；真正问题是 dev 活动 callback 不派发（§13.2）。
 
 ---
 *交叉参考：docs/冷启动-综合交接文档.md §9.5–9.7、docs/探索经验/root-vs-nonroot-自启方案对比.md、research/webos-luna-boot-api-report.md。两篇实机排查均为只读/低风险操作，未改动任何系统配置（探测用临时名 __probe_*，payload 未落库无残留）。*

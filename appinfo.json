@@ -1,7 +1,7 @@
 {
     "id": "com.woltv.wakepc",
-    "version": "0.0.13",
-    "buildHash": "16fdf3e",
+    "version": "0.0.14",
+    "buildHash": "dev",
     "vendor": "WOL TV",
     "type": "web",
     "main": "index.html",
@@ -17,7 +17,7 @@
     "handlesRelaunch": false,
     "supportResidentLauncher": true,
     "residentApp": true,
-    "requiredACG": ["activity.operation", "database.operation", "network.query"],
+    "requiredACG": ["activity.operation", "database.operation", "network.query", "application.launcher"],
     "capabilities": [
         { "name": "luna.publish" },
         { "name": "luna.subscribe" }

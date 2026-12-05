@@ -109,6 +109,7 @@ var fs = require('fs');                   P('require fs ok')
 var net = require('net');                 P('require net ok')
 
 var SERVICE_NAME = 'com.woltv.wakepc.service';
+var APP_ID = 'com.woltv.wakepc';
 var DB_URI = 'luna://com.palm.db';
 var KIND = 'com.woltv.wakepc:1';
 var TVPOWER_URI = 'luna://com.webos.service.tvpower/power';
@@ -717,30 +718,69 @@ function keepResident() {
     }
 }
 
-function ensurePersistActivity() {
+// Create one persist activity. Persist activities are rehydrated by the
+// ActivityManager at boot and (re)started then; that boot-time dispatch is the
+// only cold-boot trigger available to a dev app on this firmware. NOTE: on
+// 43.22.38 AM never dispatches the callback at *creation* time for dev-created
+// activities (verified with 10+ experiments, incl. whitelisted targets), so
+// start:true here does not pop the app during normal service starts.
+function createPersistActivity(suffix, callback) {
     lunaCall(ACTIVITY_URI, 'create', {
         activity: {
-            name: SERVICE_NAME + '.persist',
+            name: SERVICE_NAME + '.' + suffix,
             description: 'Persistent watchdog to relaunch WOL service after cold boot',
             type: { persist: true, background: true },
-            callback: {
-                method: 'luna://' + SERVICE_NAME + '/wake',
-                params: { reason: 'boot' }
-            }
+            callback: callback
         },
         start: true,
         replace: true,
         subscribe: true
     }, function (res) {
         var p = res || {};
-        P('persist callback', { returnValue: p.returnValue, subscribed: p.subscribed, errorText: p.errorText || '' });
+        P('persist callback ' + suffix, { returnValue: p.returnValue, subscribed: p.subscribed, errorText: p.errorText || '' });
         if (p.returnValue === false) {
-            LOG('error', 'persist activity create failed', { errorText: p.errorText || '' });
+            LOG('error', 'persist activity create failed', { suffix: suffix, errorText: p.errorText || '' });
         } else {
-            LOG('info', 'persist activity created');
-            P('persist created', { activityId: p.activityId || '' });
+            LOG('info', 'persist activity created', { suffix: suffix });
+            P('persist created ' + suffix, { activityId: p.activityId || '' });
         }
     }, 8000);
+}
+
+function ensurePersistActivity() {
+    // Path 1: direct WOL callback. Works if boot-time dispatch uses AM's main
+    // identity (unrestricted outbound). No app UI involved.
+    createPersistActivity('persist', {
+        method: 'luna://' + SERVICE_NAME + '/wake',
+        params: { reason: 'boot' }
+    });
+    // Path 2: launch the app through the whitelisted applicationManager/launch
+    // callback (present in activities.callbacks.compat.api.json). If boot-time
+    // dispatch uses the restricted .client identity, only whitelisted targets
+    // fire; launching the app lets it start the service and send the boot WOL,
+    // then auto-close so the HDMI picture is not covered.
+    createPersistActivity('persist.launch', {
+        method: 'luna://com.webos.applicationManager/launch',
+        params: { id: APP_ID, params: { bootWake: true } }
+    });
+}
+
+// Cold-boot self-heal: if the service is starting within a few minutes of a
+// kernel boot, the TV just cold-booted (quick-start snapshot was discarded) and
+// no tvpower prepare/resume event will arrive for this boot. Send the boot WOL
+// ourselves. getSystemUptime returns seconds since kernel boot. On a normal
+// deploy (TV up for a long time) uptime is large, so this is a no-op; on a
+// snapshot resume the service is already alive and never re-runs this path.
+function checkBootWake() {
+    lunaCall('luna://com.webos.service.systemservice', 'time/getSystemUptime', {}, function (res) {
+        var up = res && res.uptime;
+        var sec = typeof up === 'number' ? up : parseFloat(up);
+        P('checkBootWake', { returnValue: res && res.returnValue, uptimeSec: isNaN(sec) ? null : sec });
+        if (!isNaN(sec) && sec >= 0 && sec < 180) {
+            LOG('info', 'fresh cold boot detected, sending boot WOL', { uptimeSec: sec });
+            triggerWake('boot', { source: 'uptime', uptimeSec: sec });
+        }
+    }, 5000);
 }
 
 function startWakeFeature() {
@@ -751,6 +791,7 @@ function startWakeFeature() {
     keepResident();
     ensurePersistActivity();
     ensurePowerTriggers();
+    checkBootWake();
     LOG('info', 'wake feature enabled');
     P('wake feature enabled');
 }

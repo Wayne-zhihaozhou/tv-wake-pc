@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$TvIp       = '192.168.1.4',
     [int]   $TvPort     = 9922,
@@ -328,7 +328,7 @@ function Set-BuildHash([string]$stageApp, [string]$hash) {
     $info = $raw | ConvertFrom-Json
     $info | Add-Member -NotePropertyName 'buildHash' -NotePropertyValue $hash -Force
     $json = $info | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($staged, $json, (New-Object System.Text.UTF8Encoding($true)))
+    [System.IO.File]::WriteAllText($staged, $json, (New-Object System.Text.UTF8Encoding($false)))
     return $true
 }
 
@@ -404,14 +404,33 @@ try {
     if ($cfgJson) { $devNames = @($cfgJson | ForEach-Object { $_.name }) }
     $script:GetKeyMsg = $null
     Info "现有 ares 设备: $($devNames -join ', ')"
-    Ok "注册/更新设备 '$Device'（连接 $TvIp`:$TvPort 取信任密钥）..."
-    if (-not (Register-AresTvDevice $cfgPath $Device $TvIp $TvPort)) {
-        $detail = if ($script:GetKeyMsg) { " (" + $script:GetKeyMsg + ")" } else { "" }
-        Fail "自动注册设备 '$Device' 失败$detail。"
-        Fail "请确认电视 Developer Mode 保持前台、Key Server=ON 且 Passphrase 正确；或手动: ares-novacom --getkey --device $Device --passphrase <码>"
-        $summary += 'FAIL cfg'; exit 1
+
+    # 若设备已注册且本机已有信任密钥，则直接复用、跳过 --getkey。
+    # Passphrase 会随 Dev Mode 会话/电视重启变化，但已信任的 SSH 密钥长期有效，
+    # 因此只要密钥文件还在就不必再让 Dev Mode 保持前台取密钥。
+    $existingKey = $null
+    if ($cfgJson) {
+        foreach ($d in $cfgJson) {
+            if ($d.name -eq $Device -and $d.privateKey -and $d.privateKey.openSsh) {
+                $kn = $d.privateKey.openSsh
+                if (Test-Path (Join-Path $env:USERPROFILE ".ssh\$kn")) { $existingKey = $kn }
+            }
+        }
     }
-    Ok "已注册设备 '$Device'，信任密钥 $script:KeyName"
+    if ($existingKey) {
+        $script:KeyName = $existingKey
+        $script:KeyAlreadyFetched = $true
+        Ok "复用已信任密钥 '$existingKey'，跳过 --getkey"
+    } else {
+        Ok "注册/更新设备 '$Device'（连接 $TvIp`:$TvPort 取信任密钥）..."
+        if (-not (Register-AresTvDevice $cfgPath $Device $TvIp $TvPort)) {
+            $detail = if ($script:GetKeyMsg) { " (" + $script:GetKeyMsg + ")" } else { "" }
+            Fail "自动注册设备 '$Device' 失败$detail。"
+            Fail "请确认电视 Developer Mode 保持前台、Key Server=ON 且 Passphrase 正确；或手动: ares-novacom --getkey --device $Device --passphrase <码>"
+            $summary += 'FAIL cfg'; exit 1
+        }
+        Ok "已注册设备 '$Device'，信任密钥 $script:KeyName"
+    }
 
     $keyName   = Set-AresEndpoint $cfgPath $Device '127.0.0.1' $relayPort
     if (-not $keyName) {

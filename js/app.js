@@ -582,22 +582,46 @@
     }
     wireToggle(els.enableWake, '魔术包唤醒功能');
 
-    // ===== Route B：开机自启触发（常驻 App 拉起 JS 服务）=====
-    // 加 residentApp 后，系统冷启动会拉起本 App；这里主动调服务把 JS 服务拉起来。
-    // 注意：常驻 App 开机弹 UI 是已知取舍（见交接文档）。若可接受自动关窗，取消下面两行注释即可。
-    function bootTrigger(ev) {
-        log('info', 'bootTrigger', { type: ev && ev.type });
+    // ===== Route B：开机自启触发（常驻 App / persist 活动拉起 JS 服务）=====
+    // 冷启动时 ActivityManager 的 persist 活动会通过 applicationManager/launch
+    // 拉起本 App（params.bootWake=true）。这里主动调服务把 JS 服务拉起来；服务
+    // 启动时若检测到刚冷启动（uptime<180s）会自行发送开机魔术包。随后自动关窗，
+    // 避免遮挡 HDMI 画面。手动打开（无 bootWake）则保持窗口、不自动关闭。
+    function readLaunchParams() {
         try {
-            callService("getStatus", {}, 8000).catch(function (err) {
-                log('error', 'bootTrigger getStatus failed', { errorText: err && (err.errorText || err.message) });
-            });
+            if (window.PalmSystem && window.PalmSystem.launchParams) {
+                var lp = window.PalmSystem.launchParams;
+                if (typeof lp === 'string') { return JSON.parse(lp); }
+                if (typeof lp === 'object') { return lp; }
+            }
+        } catch (e) { }
+        return {};
+    }
+
+    function bootTrigger(ev) {
+        var lp = readLaunchParams();
+        var bootWake = !!(lp && lp.bootWake);
+        log('info', 'bootTrigger', { type: ev && ev.type, bootWake: bootWake });
+        try {
+            // getStatus 拉起服务；服务在冷启动时会自发开机魔术包。再补一次 wake
+            // 作为兜底（魔术包重复无害，电脑已开机时会忽略）。
+            callService('getStatus', {}, 8000)
+                .then(function () {
+                    if (bootWake) { return callService('wake', { reason: 'boot' }, 10000); }
+                })
+                .catch(function (err) {
+                    log('error', 'bootTrigger service call failed', { errorText: err && (err.errorText || err.message) });
+                });
         } catch (e) {
             log('error', 'bootTrigger threw', { error: String(e && e.message || e) });
         }
-        // window.setTimeout(function () {
-        //     try { if (window.PalmSystem && typeof window.PalmSystem.close === "function") { window.PalmSystem.close(); return; } } catch (e) {}
-        //     try { window.close(); } catch (e) {}
-        // }, 1500);
+        if (bootWake) {
+            window.setTimeout(function () {
+                log('info', 'bootTrigger auto-close (bootWake)');
+                try { if (window.PalmSystem && typeof window.PalmSystem.close === 'function') { window.PalmSystem.close(); return; } } catch (e) { }
+                try { window.close(); } catch (e) { }
+            }, 3000);
+        }
     }
     try {
         if (window.document && window.document.addEventListener) {
