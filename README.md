@@ -32,11 +32,18 @@ npm install -g @webos-tools/cli
 
 ### 一键部署
 
+**最简单：直接双击项目根目录的 `deploy.ps1`**（或 `deploy.bat`）。脚本会自动完成下方所有步骤，完成后弹框提示，点「确定」关闭窗口即可。
+
+也可在 PowerShell 中运行：
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1
 ```
 
 脚本会自动完成：检查 ares CLI → 定位本地网卡 → 测试电视连通性 → 启动本地中继并指向电视 → 获取 SSH 密钥 → 打包（注入提交哈希）→ 安装 → 启动应用。
+
+> - `deploy.ps1` 为 UTF-8 with BOM，Windows PowerShell 5.1 下双击不会因「假语法错误」闪退；`deploy.bat` 是启动器，适合不习惯开终端的用户。
+> - 本机执行策略已设为 `Bypass`，脚本不会被「禁止运行脚本」拦截；Passphrase 通常会自动从 ares 配置读取，一般无需手动输入。
 
 ---
 
