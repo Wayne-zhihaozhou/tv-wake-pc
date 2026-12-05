@@ -68,8 +68,9 @@ persist「看门狗」由服务启动后 `ensurePersistActivity()` 才创建（�
 - jail/服务**能**创建 persist（payload 送得进、创建成功），但 **43.22.38 上 dev 创建的活动 callback 从不派发**（§13.2 坐实）→ 建了也不触发；
 - residentApp（route B）真冷启动落 HDMI 时不拉起（已实机确认）。
 
-> **2026-12-05 更新**：真冷启动（快照被丢弃）时服务不被任何机制拉起是坐实的根因。v0.0.14 押注「boot 时 persist 重水合派发」
-> 这条尚未验证的路径（双 persist + 服务 uptime 自愈 + bootWake 自动关窗），待用户拔电冷启动实测；若仍失败则非 root 路线穷尽。
+> **2026-12-05 更新**：真冷启动（快照被丢弃）时服务不被任何机制拉起是坐实的根因。v0.0.14 押注的「boot 时 persist 重水合派发」
+> 已被用户拔电冷启动实测**证伪**（服务无任何启动记录）→ **非 root 路线正式穷尽，必须 root**。
+> v0.0.15 兜底：打开 App 即自动发包（Quick Access 数字键一键唤醒）。
 
 ---
 
@@ -102,8 +103,9 @@ persist「看门狗」由服务启动后 `ensurePersistActivity()` 才创建（�
 ## 下一步动作清单
 - [x] 明确用户主场景：**真冷开机（快照丢弃）服务不被拉起**已坐实（§13）；待机/快速启动+ 走 tvpower 路径 B 可靠。
 - [x] v0.0.14 已部署：双 persist（直发 wake + 白名单 launch）+ 服务 uptime<180s 自愈 + App bootWake 自动关窗。
-- [ ] **用户拔电冷启动实测** v0.0.14：电视关机→拔电 10s→插电→遥控开机，看电脑是否自动醒（§13.5）。
-- [ ] 若仍不醒 → boot 时 persist 派发也被门控 → 非 root 路线穷尽 → 走 cani.rootmy.tv 判定 → dejavuln root → route A setSystemConfig（43.22.38 大概率已封堵，需用户评估）。
+- [x] **用户拔电冷启动实测（2026-12-05）：失败**。uptime=381s 真冷启动、服务无任何启动记录、home 无自动拉起 → **boot 时 persist 派发同样被门控，非 root 路线正式穷尽**（交接 §13.5）。
+- [x] v0.0.15 兜底已部署：任何方式打开 App 自动发包；配合 Quick Access 数字键一键唤醒（交接 §13.7）。
+- [ ] 全自动唯一出路：cani.rootmy.tv 查 43.22.38 兼容性 → 可 root 则 route A setSystemConfig；不可 root 则考虑常开设备（路由器/NAS/树莓派）检测电视上线代发包（交接 §13.8）。
 - [ ] 更正：旧「payload 送不进」论断作废；真正问题是 dev 活动 callback 不派发（§13.2）。
 
 ---
